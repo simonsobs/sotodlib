@@ -30,6 +30,7 @@ import sqlalchemy as sqy
 import yaml
 from scipy.optimize import least_squares, minimize
 from scipy.sparse import csr_array
+from scipy.interpolate import SmoothBivariateSpline
 from sotodlib.coords import optics
 from sotodlib.core import Context, metadata
 from sotodlib.io.metadata import read_dataset
@@ -82,6 +83,8 @@ default_config = {
     "pool_type": "thread",
     "pool_size": 1,
     "zero_nuisance": False,
+    "spline_correction": True,
+    "spline_s": 5e-3,
 }
 
 
@@ -1150,6 +1153,12 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
         system, "transformed", os.path.join(data_dir, "per_obs.sqlite"), outfile
     )
 
+    # Zero out spline correction
+    for rx in system.receivers:
+        for ot in rx.optics_tubes:
+            for fp in ot.focal_planes:
+                fp.transform_corr.xyz[:] = 0 
+
     # Setup fit params
     params, bounds, scales = fpc.setup_fit_params(system, cfg, old_system)
     logger.info(params[: len(system.parameters)])
@@ -1297,10 +1306,8 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
                     err_cutoff = np.nanmean(errs_full) + cfg.outlier_sigma * np.nanstd(
                         errs_full
                     )
-                    print(err_cutoff)
                     for meas, err, wmsk in zip(fp.focal_planes, all_errs, wmsks):
                         mrmsk = err > err_cutoff
-                        # meas.weights[mrmsk] = 0
                         meas.wmsk[mrmsk] = False
                         meas.wmsk = meas.wmsk.copy()  # reset cache
                         tot_cut += np.sum(mrmsk[wmsk])
@@ -1309,6 +1316,21 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
             logger.info("None cut! Stopping optimization.")
             break
     logger.info("Done fitting!")
+
+    # Spline correction
+    if cfg.spline_correction:
+        for rx in system.receivers:
+            for ot in rx.optics_tubes:
+                for fp in ot.focal_planes:
+                    wmsk = fp.wmsk
+                    interp_dxi = SmoothBivariateSpline(fp.template.xi[wmsk], fp.template.eta[wmsk], fp.resid[wmsk, 0], w=fp.weights[wmsk], kx=3, ky=3, s=cfg.spline_s)
+                    fp.transform_corr.xyz[:, 0] -= interp_dxi.ev(fp.template.xi, fp.template.eta)
+                    interp_deta = SmoothBivariateSpline(fp.template.xi[wmsk], fp.template.eta[wmsk], fp.resid[wmsk, 1], w=fp.weights[wmsk], kx=3, ky=3, s=cfg.spline_s)
+                    fp.transform_corr.xyz[:, 1] -= interp_deta.ev(fp.template.xi, fp.template.eta)
+        system.set_thaw(True)
+        system.set_freeze(True)
+        _plot_fit(system, plot_dir, f"spline", cfg)
+
 
     # Save
     logger.info("Saving final fit")

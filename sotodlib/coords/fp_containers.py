@@ -1396,8 +1396,6 @@ class FocalPlane:
     - The affine transform after applying the pointing model (`pm_transform`).
     - The transformed template in the pointing model corrected frame
       (`pm_transformed`).
-    - The transformed template in the focal plane collection frame
-      (`fpc_transformed`).
 
     Derived quantities can be evaluated dynamically or stored as static
     values. When `static=True`, the public properties return the frozen
@@ -1451,9 +1449,6 @@ class FocalPlane:
         Best-fit affine transform mapping `template` to `pm_data`.
     pm_transformed : DetectorOffsets
         Template detector offsets after applying `pm_transform`.
-    fpc_transformed : DetectorOffsets
-        Template detector offsets after applying the parent collection's
-        transform.
     resid : Float[np.ndarray, "ndet 3"]
         Residuals between `data` and `transformed`.
     pm_resid : Float[np.ndarray, "ndet 3"]
@@ -1469,6 +1464,8 @@ class FocalPlane:
     template_ot : DetectorOffsets
         Reference detector layout used as the transform source in OT
         coordinates. Provided by `parent`.
+    fpc_transformed : DetectorOffsets
+        (Property) Template detector offsets after applying the parent collection's transform.
     data_msk : DetectorOffsets
         (Cached property) Detector offsets selected by `wmsk`.
     enc_msk : DetectorOffsets
@@ -1501,15 +1498,11 @@ class FocalPlane:
     pm_transformed: ClassVar[StaticOrCached[DetectorOffsets]] = StaticOrCached(
         "pm_transformed"
     )
-    fpc_transformed: ClassVar[StaticOrCached[DetectorOffsets]] = StaticOrCached(
-        "fpc_transformed"
-    )
     _pm_data_stat: DetectorOffsets = field(init=False)
     _transform_stat: Transform = field(init=False)
     _transformed_stat: DetectorOffsets = field(init=False)
     _pm_transform_stat: Transform = field(init=False)
     _pm_transformed_stat: DetectorOffsets = field(init=False)
-    _fpc_transformed_stat: DetectorOffsets = field(init=False)
 
     def __setattr__(self, name: str, value: Any, /) -> None:
         if name in ("wmsk"):
@@ -1728,7 +1721,6 @@ class FocalPlane:
         """
         self.static = True
         self._pm_data_stat = self._pm_data_dyn
-        self._fpc_transformed_stat = self._fpc_transformed_dyn
         if not optimizer:
             self._transform_stat = self._transform_dyn
             self._transformed_stat = self._transformed_dyn
@@ -1746,7 +1738,6 @@ class FocalPlane:
             What to set `self.static` to after thawing.
         """
         self.__dict__.pop("_pm_data_stat", None)
-        self.__dict__.pop("_fpc_transformed_stat", None)
         self.__dict__.pop("_transform_stat", None)
         self.__dict__.pop("_transformed_stat", None)
         self.__dict__.pop("_pm_transform_stat", None)
@@ -1786,8 +1777,8 @@ class FocalPlane:
         return _transformed(self, "_pm_transformed_stat", self.pm_transform)
 
     @property
-    def _fpc_transformed_dyn(self) -> DetectorOffsets:
-        return _transformed(self, "_pm_transformed_stat", self.parent.transform)
+    def fpc_transformed(self) -> DetectorOffsets:
+        return self.parent.transformed 
 
     @property
     def resid(self):
@@ -1865,10 +1856,6 @@ class FocalPlane:
             self._pm_transformed_stat.save(
                 f, f"{path}/pm_transformed", overwrite=overwrite
             )
-        if "_fpc_transformed_stat" in self.__dict__:
-            self._fpc_transformed_stat.save(
-                f, f"{path}/fpc_transformed", overwrite=overwrite
-            )
 
     @classmethod
     def load(
@@ -1937,10 +1924,6 @@ class FocalPlane:
             fp._pm_transform_stat = Transform.load(f, f"{path}/pm_transform")
         if "pm_transformed" in group:
             fp._pm_transformed_stat = DetectorOffsets.load(f, f"{path}/pm_transformed")
-        if "fpc_transformed" in group:
-            fp._fpc_transformed_stat = DetectorOffsets.load(
-                f, f"{path}/fpc_transformed"
-            )
 
         return fp
 
@@ -1987,6 +1970,8 @@ class FocalPlaneCollection:
     template_ot : DetectorOffsets
         Reference detector layout used as the transform source in OT
         coordinates.
+    transform_corr: DetectorOffsets
+        A per-det correction applied after `transform`.
     static : bool
         If True, return values from the frozen static fields instead of
         recomputing them.
@@ -2038,6 +2023,7 @@ class FocalPlaneCollection:
     template: DetectorOffsets
     template_fp: DetectorOffsets
     template_ot: DetectorOffsets
+    transform_corr: DetectorOffsets
     static: bool
     autofreeze: bool
     pad: bool
@@ -2170,7 +2156,9 @@ class FocalPlaneCollection:
 
     @property
     def _transformed_dyn(self) -> DetectorOffsets:
-        return _transformed(self, "_transformed_stat", self.transform)
+        base = _transformed(self, "_transformed_stat", self.transform)
+        base.xyz += self.transform_corr.xyz
+        return base
 
     @property
     def resid(self):
@@ -2220,6 +2208,7 @@ class FocalPlaneCollection:
         self.template.save(f, f"{path}/template", overwrite=overwrite)
         self.template_fp.save(f, f"{path}/template_fp", overwrite=overwrite)
         self.template_ot.save(f, f"{path}/template_ot", overwrite=overwrite)
+        self.transform_corr.save(f, f"{path}/transform_corr", overwrite=overwrite)
         for fp in self.focal_planes:
             fp.save(
                 f,
@@ -2281,6 +2270,11 @@ class FocalPlaneCollection:
             f,
             f"{path}/template_ot",
         )
+        if  f"{path}/transform_corr" in f:
+            transform_corr = DetectorOffsets.load( f, f"{path}/transform_corr",)
+        else:
+            transform_corr = deepcopy(template)
+            transform_corr.xyz[:] = 0
         group = cast(h5py.Group, f[path])
 
         collection = cls(
@@ -2289,6 +2283,7 @@ class FocalPlaneCollection:
             template=template,
             template_fp=template_fp,
             template_ot=template_ot,
+            transform_corr=transform_corr,
             static=cast(bool, group.attrs["static"]),
             autofreeze=cast(bool, group.attrs["autofreeze"]),
             pad=cast(bool, group.attrs["pad"]),
@@ -2398,7 +2393,7 @@ class OpticsTube:
             return self.focal_planes[fp_names.index(key)]
         raise IndexError(f"Invalid key: {key}")
 
-    def freeze(self, static: bool):
+    def freeze(self, static: bool, cm: bool = True, norx: bool = False):
         """
         Save the current dynamic properties to the static fields.
 
@@ -2406,11 +2401,18 @@ class OpticsTube:
         ----------
         static : bool
             What to set `self.static` to after freezing.
+        cm : bool, default: True 
+            If True then freeze the cm transform.
+        norx : bool, default: norx
+            If True then freeze the norx cm transform.
         """
         if self.allpad:
             return
         self.static = True
-        self._cm_transform_stat = self._cm_transform_dyn
+        if cm:
+            self._cm_transform_stat = self._cm_transform_dyn
+        if norx:
+            self._cm_transform_norx_stat = self._cm_transform_norx_dyn
         self.static = static
 
     def thaw(self, static: bool):
@@ -2423,6 +2425,7 @@ class OpticsTube:
             What to set `self.static` to after thawing.
         """
         self.__dict__.pop("_cm_transform_stat", None)
+        self.__dict__.pop("_cm_transform_norx_stat", None)
         self.static = static
 
     @property
@@ -2924,8 +2927,11 @@ class PointingSystem:
                     for meas in fp.focal_planes:
                         meas.freeze(True, optimizer)
                     fp.freeze(True)
-                ot.freeze(True)
+                ot.freeze(True, True, False)
             rx.freeze(True)
+            # Refreeze the OT norx case
+            for ot in rx.optics_tubes:
+                ot.freeze(True, False, True)
         self.set_static(static)
 
     def set_thaw(self, static: bool, thaw_meas: Optional[list[str]] = None):
