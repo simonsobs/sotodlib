@@ -408,9 +408,11 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
             # with a single task, but that task might not be the first one, so just
             # make it mpi-aware like the footprint stuff
             subshape, subwcs, _ = d1u.find_footprint(my_tods, wcs, comm=comm_intra)
+            del my_tods
         except d1u.DataMissing as e:
             # This happens if we ended up with no valid tods for some reason
             L.info(f"Skipping {map_name} with {e}")
+            my_tods = None
             continue
 
         # Redistribute the valid tasks. Tasks with nothing to do don't continue
@@ -494,6 +496,10 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
 
         except d1u.DataMissing as e:
             L.info(f"Skipping {map_name} with {e}")
+        finally:
+            mapdata = None
+            comm_good.Free()
+            gc.collect()
     return True
 
 
