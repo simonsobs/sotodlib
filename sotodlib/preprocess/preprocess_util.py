@@ -109,6 +109,30 @@ def update_jobdb(jdb, updates):
                     tag.value = update["error"]
 
 
+def summarize_preprocess_errors(obs_errors, run_list, raise_error=False):
+    """Count up number of failed preprocess groups and obs_ids."""
+    n_obs_fail = 0
+    n_groups_fail = 0
+
+    for out_meta in obs_errors.values():
+        n_failed = sum(entry["error"] is not None for entry in out_meta)
+
+        n_groups_fail += n_failed
+        if out_meta and n_failed == len(out_meta):
+            n_obs_fail += 1
+
+    msg = (
+        f"preprocessing is done with "
+        f"{n_obs_fail}/{len(obs_errors)} failed obsids "
+        f"and {n_groups_fail}/{len(run_list)} failed groups"
+    )
+
+    if raise_error and n_groups_fail > 0:
+        raise RuntimeError(msg)
+
+    return msg
+
+
 def _get_aman_encodings(encodings, field):
     """Encodings for flacarray compression."""
     if (
@@ -1432,7 +1456,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             os.path.exists(configs_init['archive']['index'])
             and not db_init_exist
         ):
-            logger.warn(f"{obs_id}: {group} not found in init db and skip missing={skip_missing}")
+            logger.warning(f"{obs_id}: {group} not found in init db and skip missing={skip_missing}")
             return None, None, None, (PreprocessErrors.SkipMissingError, None, None)
         # proc db exists but entry not in proc db
         if (
@@ -1440,7 +1464,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             and os.path.exists(configs_proc['archive']['index'])
             and not db_proc_exist
         ):
-            logger.warn(f"{obs_id}: {group} not found in proc db and skip missing={skip_missing}")
+            logger.warning(f"{obs_id}: {group} not found in proc db and skip missing={skip_missing}")
             return None, None, None, (PreprocessErrors.SkipMissingError, None, None)
 
     # Cannot run if proc db exists but init db does not
@@ -1692,9 +1716,6 @@ def cleanup_mandb(out_dict, out_meta, errors, configs, logger=None, overwrite=Fa
                     if overwrite and dts in f_dest:
                         del f_dest[dts]
                     f_src.copy(f_src[f'{dts}'], f_dest, f'{dts}')
-                    for member in f_src[dts]:
-                        if isinstance(f_src[f'{dts}/{member}'], h5py.Dataset):
-                            f_src.copy(f_src[f'{dts}/{member}'], f_dest[f'{dts}'], f'{dts}/{member}')
 
         if db_manager is not None:
             # Use the batch manager
