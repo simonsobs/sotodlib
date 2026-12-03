@@ -334,57 +334,64 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
         }
 
     pb_name = os.path.join(pb_path or '', f"pb_{str(int(time.time()))}.txt")
-    with open(pb_name, 'w') as f:
-        with DbBatchManager(db, batch_size=batch_size, logger=logger) as db_manager:
-            for future in tqdm(as_completed_callable(futures), total=total,
-                            desc="preprocess_tod", file=f,
-                            miniters=max(1, total // 100)):
-                obs_id, group = futures_dict[future]
-                out_meta = (obs_id, group)
-                try:
-                    out_dict, errors = future.result()
-                    obs_errors[obs_id].append({'group': group, 'error': errors[0]})
-                    logger.info(f"{obs_id}: {group} extracted successfully")
-                except Exception as e:
-                    errmsg, tb = PreprocessErrors.get_errors(e)
-                    logger.error(f"Executor Future Result Error for {obs_id}: {group}:\n{errmsg}\n{tb}")
-                    obs_errors[obs_id].append({'group': group, 'error': PreprocessErrors.ExecutorFutureError})
-                    out_dict = None
-                    errors = (PreprocessErrors.ExecutorFutureError, errmsg, tb)
+    try:
+        with open(pb_name, 'w') as f:
+            with DbBatchManager(db, batch_size=batch_size, logger=logger) as db_manager:
+                for future in tqdm(as_completed_callable(futures), total=total,
+                                desc="preprocess_tod", file=f,
+                                miniters=max(1, total // 100)):
+                    obs_id, group = futures_dict[future]
+                    out_meta = (obs_id, group)
+                    try:
+                        out_dict, errors = future.result()
+                        obs_errors[obs_id].append({'group': group, 'error': errors[0]})
+                        logger.info(f"{obs_id}: {group} extracted successfully")
+                    except Exception as e:
+                        errmsg, tb = PreprocessErrors.get_errors(e)
+                        logger.error(f"Executor Future Result Error for {obs_id}: {group}:\n{errmsg}\n{tb}")
+                        obs_errors[obs_id].append({'group': group, 'error': PreprocessErrors.ExecutorFutureError})
+                        out_dict = None
+                        errors = (PreprocessErrors.ExecutorFutureError, errmsg, tb)
 
-                futures.remove(future)
+                    futures.remove(future)
 
-                pp_util.cleanup_mandb(out_dict, out_meta, errors, configs,
-                                    logger, overwrite, db_manager=db_manager)
+                    pp_util.cleanup_mandb(out_dict, out_meta, errors, configs,
+                                        logger, overwrite, db_manager=db_manager)
 
 
-                if jobdb_path is not None:
-                    tags = {}
-                    tags["obs:obs_id"] = obs_id
-                    for gb, g in zip(group_by, group):
-                        tags['dets:' + gb] = g
+                    if jobdb_path is not None:
+                        tags = {}
+                        tags["obs:obs_id"] = obs_id
+                        for gb, g in zip(group_by, group):
+                            tags['dets:' + gb] = g
 
-                    if errors[0] is not None:
-                        jstate = JState.failed
-                        jerror = errors[0]
-                    else:
-                        jstate = JState.done
-                        jerror = None
+                        if errors[0] is not None:
+                            jstate = JState.failed
+                            jerror = errors[0]
+                        else:
+                            jstate = JState.done
+                            jerror = None
 
-                    batched_job_fields.append(
-                        {
-                            "job": tags_to_job[frozenset(tags.items())],
-                            "error": jerror,
-                            "jstate": jstate,
-                        }
-                    )
+                        # no open job when a done job is rerun without overwrite
+                        job = tags_to_job.get(frozenset(tags.items()))
+                        if job is not None:
+                            batched_job_fields.append(
+                                {
+                                    "job": job,
+                                    "error": jerror,
+                                    "jstate": jstate,
+                                }
+                            )
+                            batched_job_count += 1
 
-                    batched_job_count += 1
-
-                    if (batched_job_count >= jdb_batch_size) or (len(futures) == 0):
-                        pp_util.update_jobdb(jdb, batched_job_fields)
-                        batched_job_count = 0
-                        batched_job_fields = []
+                        if batched_job_count >= jdb_batch_size:
+                            pp_util.update_jobdb(jdb, batched_job_fields)
+                            batched_job_count = 0
+                            batched_job_fields = []
+    finally:
+        # flush the last partial batch, also when the loop stops early
+        if jobdb_path is not None:
+            pp_util.update_jobdb(jdb, batched_job_fields)
 
     logger.info(
         pp_util.summarize_preprocess_errors(obs_errors, run_list, raise_error)
