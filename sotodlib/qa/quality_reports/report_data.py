@@ -29,19 +29,6 @@ from sotodlib.io.ancil.pwv import (
 )
 
 
-logger = logging.getLogger(__name__)
-
-for h in logger.handlers[:]:
-    logger.removeHandler(h)
-
-handler = logging.StreamHandler(sys.stdout)
-handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
-
-logger.addHandler(handler)
-logger.setLevel(logging.INFO)
-logger.propagate = False
-
-
 class ReportDataConfig:
     def __init__(
         self,
@@ -60,7 +47,8 @@ class ReportDataConfig:
         make_cov_map: bool = True,
         cal_targets: Optional[List[str]] = None,
         show_hk_pb: bool = False,
-        noise_scale_factor: float = 1
+        noise_scale_factor: float = 1,
+        logger: Optional[logging.Logger] = None
     ) -> None:
         self.ctx_path: str = ctx_path
         self.platform: Literal["satp1", "satp2", "satp3", "lat"] = platform
@@ -73,6 +61,7 @@ class ReportDataConfig:
         self.show_hk_pb: bool = show_hk_pb
         self.make_cov_map = make_cov_map
         self.noise_scale_factor = noise_scale_factor
+        self.logger = logger if logger is not None else logging.getLogger(__name__)
 
         if cal_targets is None:
             self.cal_targets = ["jupiter", "saturn", "tau_A", "tauA", "cenA", "mars"]
@@ -250,7 +239,7 @@ def get_and_merge_apex_pwv(cfg: ReportDataConfig, toco_pwv=None):
     except Exception as e:
         errmsg = f"{type(e)}: {e}"
         tb = "".join(traceback.format_tb(e.__traceback__))
-        logger.error(f"get_apex_data failed with {errmsg}\n{tb}")
+        cfg.logger.error(f"get_apex_data failed with {errmsg}\n{tb}")
         apex = None
 
     if apex is not None:
@@ -320,7 +309,7 @@ def load_influx_data(cfg: ReportDataConfig) -> pd.DataFrame:
     missing_keys = [key for key in keys if key not in df]
 
     if missing_keys:
-        logger.warning(f"missing keys from influxdb: {missing_keys}")
+        cfg.logger.warning(f"missing keys from influxdb: {missing_keys}")
         return None
 
     df["time"] = pd.to_datetime(df["time"])
@@ -441,7 +430,7 @@ def merge_influx_and_obs_list(df: pd.DataFrame, obs_list: List[ObsInfo], platfor
             )
 
 
-def populate_hkdb_fields(hkdb_data, pwv, obs_list):
+def populate_hkdb_fields(hkdb_data, pwv, obs_list, cfg: ReportDataConfig):
     """
     Attach weather + PWV data to obs_list.
     """
@@ -464,7 +453,7 @@ def populate_hkdb_fields(hkdb_data, pwv, obs_list):
 
         if attr == "pwv":
             if pwv is None:
-                logger.warning("\tPWV data not found")
+                cfg.logger.warning("\tPWV data not found")
                 for o in obs_list:
                     o.pwv = np.nan
                 continue
@@ -483,7 +472,7 @@ def populate_hkdb_fields(hkdb_data, pwv, obs_list):
             continue
 
         if hkdb_data is None or key not in hkdb_data:
-            logger.warning(f"\t{attr} data not found")
+            cfg.logger.warning(f"\t{attr} data not found")
             for o in obs_list:
                 setattr(o, attr, np.nan)
             continue
@@ -575,7 +564,7 @@ class ReportData:
     def build(cls, cfg: ReportDataConfig) -> "ReportData":
         ctx = Context(cfg.ctx_path)
 
-        logger.info("Building obs List")
+        cfg.logger.info("Building obs List")
         rows = ctx.obsdb.query(
             f"start_time >= {cfg.start_time.timestamp()} and "
             f"start_time <= {cfg.stop_time.timestamp()}"
@@ -592,7 +581,7 @@ class ReportData:
             obs_list[i].obs_tags = ",".join(obs_tags.get(o["obs_id"], []))
 
         if cfg.longterm_obs_file is not None:
-            logger.info("Getting longterm data")
+            cfg.logger.info("Getting longterm data")
             longterm_obs_df = cls.load(cfg.longterm_obs_file)
         else:
             longterm_obs_df = None
@@ -600,10 +589,10 @@ class ReportData:
         # hkdb
         if cfg.load_hkdb:
             try:
-                logger.info("Getting hkdb data")
+                cfg.logger.info("Getting hkdb data")
                 hkdb_data = load_hkdb(cfg)
             except Exception as e:
-                logger.error(f"load_hkdb failed with {e}")
+                cfg.logger.error(f"load_hkdb failed with {e}")
                 hkdb_data = None
         else:
             hkdb_data = None
@@ -617,27 +606,27 @@ class ReportData:
         else:
             toco_pwv = None
 
-        logger.info("Merging Toco and APEX PWV")
+        cfg.logger.info("Merging Toco and APEX PWV")
         pwv = get_and_merge_apex_pwv(cfg, toco_pwv)
 
-        logger.info("Loading Influx data")
+        cfg.logger.info("Loading Influx data")
         influx_df = load_influx_data(cfg)
 
         if influx_df is not None:
-            logger.info("Merging InfluxDb data with obs list")
+            cfg.logger.info("Merging InfluxDb data with obs list")
             merge_influx_and_obs_list(influx_df, obs_list, cfg.platform, cfg.noise_scale_factor)
         else:
-            logger.warning("InfluxDb data not found")
+            cfg.logger.warning("InfluxDb data not found")
 
         # Get hkdb params for each obs
-        populate_hkdb_fields(hkdb_data, pwv, obs_list)
+        populate_hkdb_fields(hkdb_data, pwv, obs_list, cfg)
 
         data: "ReportData" = cls(
             cfg=cfg, obs_list=obs_list, pwv=pwv, longterm_obs_df=longterm_obs_df
         )
 
         if cfg.load_source_footprints:
-            logger.info("Loading Source Footprints")
+            cfg.logger.info("Loading Source Footprints")
             source_footprints = get_source_footprints(data)
             data.source_footprints = source_footprints
 
@@ -649,7 +638,7 @@ class ReportData:
         Save compiled data to an H5 file.
         """
         with h5py.File(data_path, "w" if overwrite else "a") as hdf:
-            d = self.cfg.__dict__.copy()
+            d = {k: v for k, v in self.cfg.__dict__.items() if k != "logger"}
             for k, v in d.items():
                 if isinstance(v, dt.datetime):
                     d[k] = v.isoformat()

@@ -4,6 +4,8 @@ from sotodlib.mapmaking.utils import downsample_obs
 from sotodlib import coords
 from pixell import enmap, enplot
 from sotodlib.qa.quality_reports.report_data import ReportData, ReportDataConfig, load_hkdb, get_and_merge_apex_pwv
+from sotodlib.site_pipeline.utils.pipeline import main_launcher
+from sotodlib.site_pipeline.utils.logging import init_logger
 from typing import Literal, Union, Dict, Any, Optional, Tuple, List, Callable
 import numpy as np
 import datetime as dt
@@ -22,7 +24,8 @@ from dateutil.relativedelta import relativedelta
 from importlib import reload
 reload(plots)
 
-from sotodlib.site_pipeline.utils.pipeline import main_launcher
+
+logger = init_logger('generate_reports', 'generate-reports: ')
 
 
 def generate_coverage_map(ctx_path: str, obs_id: str):
@@ -118,9 +121,11 @@ class GenerateReportConfig:
         stop_time: Union[dt.datetime, int, float, str, None] = None,
         overwrite_html: bool = False,
         overwrite_data: bool = False,
+        overwrite_cov_map: bool = False,
         skip_html: bool = False,
         template_dir: Optional[str] = None,
-        make_html_index: bool = False
+        make_html_index: bool = False,
+        good_pwv_lim: float = 3.0
     ) -> None:
         self.platform: Literal["satp1", "satp2", "satp3", "lat"] = platform
         self.site_url: str = site_url
@@ -145,10 +150,12 @@ class GenerateReportConfig:
         self.output_root = output_root
         self.overwrite_html = overwrite_html
         self.overwrite_data = overwrite_data
+        self.overwrite_cov_map = overwrite_cov_map
         self.template_dir = template_dir
         self.data_config = data_config
         self.skip_html = skip_html
         self.make_html_index = make_html_index
+        self.good_pwv_lim = good_pwv_lim
 
         self.time_intervals: List[Tuple[dt.datetime, dt.datetime]] = []
         if self.report_interval == "range":
@@ -190,6 +197,7 @@ def _main(
     report_interval: Optional[str] = None,
     overwrite_html: Optional[bool] = None,
     overwrite_data: Optional[bool] = None,
+    overwrite_cov_map: Optional[bool] = None,
     load_source_footprints: Optional[bool] = None,
     make_cov_map: Optional[bool] = None,
 ) -> None:
@@ -213,6 +221,9 @@ def _main(
     if overwrite_data is not None:
         cfg["overwrite_data"] = overwrite_data
 
+    if overwrite_cov_map is not None:
+        cfg["overwrite_cov_map"] = overwrite_cov_map
+
     if load_source_footprints is not None:
         cfg["data_config"]["load_source_footprints"] = load_source_footprints
 
@@ -225,7 +236,11 @@ def _main(
 
     n_failed = 0
 
-    for start_time, stop_time in tqdm(cfg.time_intervals, total=len(cfg.time_intervals)):
+    for start_time, stop_time in tqdm(
+        cfg.time_intervals,
+        total=len(cfg.time_intervals),
+        desc="Running Interval"
+    ):
         time_str = f"{start_time:%Y%m%d}_{stop_time:%Y%m%d}"
         subdir = os.path.join(base_path, time_str)
         report_file = os.path.join(subdir, "report.html")
@@ -238,6 +253,7 @@ def _main(
             stop_time=stop_time,
             platform=cfg.platform,
             site_url=cfg.site_url,
+            logger=logger,
             **cfg.data_config,
         )
 
@@ -266,7 +282,8 @@ def _main(
                 data.pwv = get_and_merge_apex_pwv(data_cfg, toco_pwv)
 
             if data_cfg.make_cov_map:
-                if not os.path.exists(map_fits_file) or cfg.overwrite_data:
+                if not os.path.exists(map_fits_file) or cfg.overwrite_cov_map:
+                    logger.info("Generating new coverage map")
                     cmb_obs_list = [o for o in data.obs_list if o.obs_subtype == "cmb"]
 
                     futures = []
@@ -287,17 +304,21 @@ def _main(
                         # for metadata errors
                         except Exception as e:
                             tb = ''.join(traceback.format_tb(e.__traceback__))
-                            print(f"Coverage map generation failed {time_str}: {tb} {e}")
+                            logger.error(f"Coverage map generation failed {time_str}: {tb} {e}")
                             continue
                         futures.remove(future)
 
                     if data.w is not None:
+                        logger.info(f"Saving coverage map to {map_fits_file}")
                         enmap.write_map(map_fits_file, data.w)
                         f = enplot.plot(data.w, grid=True, downgrade=1, mask=0, ticks=10, colorbar=True)
+                        logger.info(f"Saving coverage map png file to {map_png_file}")
                         enplot.write(map_png_file, f[0])
                 else:
+                    logger.info(f"Loading coverage map from {map_fits_file}")
                     data.w = enmap.read_map(map_fits_file)
                     if not os.path.exists(map_png_file):
+                        logger.info(f"Saving coverage map png file to {map_png_file}")
                         f = enplot.plot(data.w, grid=True, downgrade=1, mask=0, ticks=10, colorbar=True)
                         enplot.write(map_png_file, f[0])
 
@@ -305,6 +326,7 @@ def _main(
                 if data.cfg.longterm_obs_file != longterm_path:
                     longterm_data = ReportData.load(data.cfg.longterm_obs_file)
                     longterm_path = data.cfg.longterm_obs_file
+                logger.info("Rendering report")
                 render_report(
                     cfg,
                     data,
@@ -313,12 +335,13 @@ def _main(
                     longterm_data=longterm_data,
                     map_png_file=map_png_file,
                 )
-                # update longterm obs file
+                # update longterm obs file when running with monthly interval
                 if longterm_path is not None and cfg.report_interval == "monthly":
+                    logger.info("Appending interval to longterm report")
                     data.save(longterm_path, overwrite=False, update_footprints=False)
         except Exception as e:
             tb = ''.join(traceback.format_tb(e.__traceback__))
-            print(f"Failed to generate report for {time_str}: {tb} {e}")
+            logger.error(f"Failed to generate report for {time_str}: {tb} {e}")
             n_failed += 1
 
     create_manifest(cfg.output_root, os.path.join(cfg.output_root, "manifest.json"))
@@ -379,7 +402,7 @@ def render_report(
         for name, (field, ylabel, title, transform) in time_plots.items()
     }
 
-    obs_efficiency_plots = plots.wafer_obs_efficiency(data)
+    obs_efficiency_plots = plots.wafer_obs_efficiency(data, good_pwv_lim=cfg.good_pwv_lim)
     source_footprint_plots = plots.source_footprints(data)
     figures: Dict[str, go.Figure] = {
         "obs_efficiency_heatmap": obs_efficiency_plots.heatmap,
@@ -455,7 +478,7 @@ def render_report(
 
             mean_pwv = np.mean(pwv[m])
 
-            if mean_pwv < 3:
+            if mean_pwv < cfg.good_pwv_lim:
                 good += 1
 
         good_pwv_time_hrs = total_time_hrs * (good / NSEG)
@@ -463,7 +486,7 @@ def render_report(
     else:
         good_pwv_time_hrs = 0
 
-    cmb_good_pwv_time_hrs = np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cmb" and o.pwv < 3])) / 3600
+    cmb_good_pwv_time_hrs = np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cmb" and o.pwv < cfg.good_pwv_lim])) / 3600
     cmb_all_pwv_time_hrs = np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cmb" and o.pwv])) / 3600
     idle_good_pwv_time_hrs = good_pwv_time_hrs - cmb_good_pwv_time_hrs
     idle_all_pwv_time_hrs = total_time_hrs - cmb_all_pwv_time_hrs
@@ -498,9 +521,9 @@ def render_report(
             "Longest Gap Between Obs (hrs)": np.round(longest_gap / 3600, 2),
             "Time Spent on CMB Observations (hrs)": np.round(np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cmb"])) / 3600, 1),
             "Time Spent on Cal Observations (hrs)": np.round(np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cal"])) / 3600, 1),
-            "Percentage of Time on CMB Observations (Any slot | PWV < 3):": np.round(100 * cmb_good_pwv_time_hrs / good_pwv_time_hrs, 2),
+            f"Percentage of Time on CMB Observations (Any slot | PWV < {cfg.good_pwv_lim}):": np.round(100 * cmb_good_pwv_time_hrs / good_pwv_time_hrs, 2),
             "Percentage of Time on CMB Observations (Any slot):": np.round(100 * cmb_all_pwv_time_hrs / total_time_hrs, 2),
-            "Percentage of Time spent not observing CMB (Any slot | PWV < 3):": np.round(100 * idle_good_pwv_time_hrs / good_pwv_time_hrs, 2),
+            f"Percentage of Time spent not observing CMB (Any slot | PWV < {cfg.good_pwv_lim}):": np.round(100 * idle_good_pwv_time_hrs / good_pwv_time_hrs, 2),
             "Percentage of Time spent not observing CMB (Any slot):": np.round(100 * idle_all_pwv_time_hrs / total_time_hrs, 2),
             "Average Duration of CMB Observations (hrs)": np.round(np.nanmean(v) / 3600, 2) if (v := [o.duration for o in unique_obs if o.obs_subtype == "cmb"]) else 0,
             "Average Duration of Cal Observations (hrs)": np.round(np.nanmean(v) / 3600, 2) if (v := [o.duration for o in unique_obs if o.obs_subtype == "cal"]) else 0,
@@ -539,6 +562,7 @@ def main(
     report_interval: Optional[str] = None,
     overwrite_html: Optional[bool] = None,
     overwrite_data: Optional[bool] = None,
+    overwrite_cov_map: Optional[bool] = None,
     load_source_footprints: Optional[bool] = None,
     make_cov_map: Optional[bool] = None,
     nproc: int = 1
@@ -556,6 +580,7 @@ def main(
             report_interval=report_interval,
             overwrite_html=overwrite_html,
             overwrite_data=overwrite_data,
+            overwrite_cov_map=overwrite_cov_map,
             load_source_footprints=load_source_footprints,
             make_cov_map=make_cov_map,
         )
