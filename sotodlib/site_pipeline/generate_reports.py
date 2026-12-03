@@ -28,12 +28,16 @@ reload(plots)
 logger = init_logger('generate_reports', 'generate-reports: ')
 
 
-def generate_coverage_map(ctx_path: str, obs_id: str):
+def generate_coverage_map(
+    ctx_path: str,
+    obs_id: str,
+    map_res_arcmin: float = 10.0,
+):
     """
     Load an obs_id and generate a hits map with pixell.
     """
     ctx = Context(ctx_path)
-    res = 10./60 * coords.DEG
+    res = map_res_arcmin / 60.0 * coords.DEG
 
     geom = enmap.fullsky_geometry(res=res, proj='car')
     aman = ctx.get_obs(obs_id, no_signal=True)
@@ -66,7 +70,7 @@ def create_manifest(base_dir: str, output_file: str):
         entries = []
         candidates = []
 
-        for folder_name in sorted(os.listdir(parent)):
+        for folder_name in sorted(os.listdir(parent), reverse=True):
             folder_path = os.path.join(parent, folder_name)
 
             if not os.path.isdir(folder_path):
@@ -125,7 +129,8 @@ class GenerateReportConfig:
         skip_html: bool = False,
         template_dir: Optional[str] = None,
         make_html_index: bool = False,
-        good_pwv_lim: float = 3.0
+        good_pwv_lim: float = 3.0,
+        map_res_arcmin: float = 10.0,
     ) -> None:
         self.platform: Literal["satp1", "satp2", "satp3", "lat"] = platform
         self.site_url: str = site_url
@@ -134,16 +139,24 @@ class GenerateReportConfig:
         def convert_to_datetime(
             time: Union[dt.datetime, int, float, str, None],
         ) -> dt.datetime:
-            if isinstance(time, type(None)):
+            if time is None:
                 return dt.datetime.now(tz=dt.timezone.utc)
+
+            if isinstance(time, (int, float)):
+                return dt.datetime.fromtimestamp(
+                    time,
+                    tz=dt.timezone.utc,
+                )
+
             if isinstance(time, str):
-                return dt.datetime.fromisoformat(time)
-            elif isinstance(time, (int, float)):
-                return dt.datetime.fromtimestamp(time)
-            elif isinstance(time, dt.datetime):
-                return time
-            else:
-                raise Exception(f"Could not convert type {type(time)} to datetime")
+                time = dt.datetime.fromisoformat(time)
+
+            if isinstance(time, dt.datetime):
+                if time.tzinfo is None:
+                    return time.replace(tzinfo=dt.timezone.utc)
+                return time.astimezone(dt.timezone.utc)
+
+            raise Exception(f"Could not convert type {type(time)} to datetime")
 
         self.start_time = convert_to_datetime(start_time)
         self.stop_time = convert_to_datetime(stop_time)
@@ -156,6 +169,7 @@ class GenerateReportConfig:
         self.skip_html = skip_html
         self.make_html_index = make_html_index
         self.good_pwv_lim = good_pwv_lim
+        self.map_res_arcmin = map_res_arcmin
 
         self.time_intervals: List[Tuple[dt.datetime, dt.datetime]] = []
         if self.report_interval == "range":
@@ -167,6 +181,10 @@ class GenerateReportConfig:
                 delta = dt.timedelta(weeks=1)
             elif self.report_interval == "monthly":
                 delta = relativedelta(months=1)
+            else:
+                raise ValueError(
+                    f"Invalid report_interval: {self.report_interval}"
+                )
             start: dt.datetime = self.start_time
             self.time_intervals = []
             now = dt.datetime.now(tz=dt.timezone.utc)
@@ -200,6 +218,7 @@ def _main(
     overwrite_cov_map: Optional[bool] = None,
     load_source_footprints: Optional[bool] = None,
     make_cov_map: Optional[bool] = None,
+    map_res_arcmin: Optional[float] = None,
 ) -> None:
 
     with open(cfg, "r") as f:
@@ -229,6 +248,9 @@ def _main(
 
     if make_cov_map is not None:
         cfg["data_config"]["make_cov_map"] = make_cov_map
+
+    if map_res_arcmin is not None:
+        cfg["map_res_arcmin"] = map_res_arcmin
 
     cfg = GenerateReportConfig.from_dict(cfg)
 
@@ -270,7 +292,7 @@ def _main(
             else:
                 data = ReportData.load(data_file)
                 try:
-                    hkdb_data = load_hkdb(cfg)
+                    hkdb_data = load_hkdb(data_cfg)
                 except Exception as e:
                     hkdb_data = None
 
@@ -291,7 +313,8 @@ def _main(
                         futures.append(executor.submit(
                                 generate_coverage_map,
                                 data.cfg.ctx_path,
-                                o.obs_id))
+                                o.obs_id,
+                                cfg.map_res_arcmin))
 
                     total = len(futures)
                     for future in tqdm(as_completed_callable(futures), total=total,
@@ -322,7 +345,7 @@ def _main(
                         f = enplot.plot(data.w, grid=True, downgrade=1, mask=0, ticks=10, colorbar=True)
                         enplot.write(map_png_file, f[0])
 
-            if not os.path.exists(report_file) or cfg.overwrite_html and not cfg.skip_html:
+            if (not os.path.exists(report_file) or cfg.overwrite_html) and not cfg.skip_html:
                 if data.cfg.longterm_obs_file != longterm_path:
                     longterm_data = ReportData.load(data.cfg.longterm_obs_file)
                     longterm_path = data.cfg.longterm_obs_file
@@ -470,25 +493,40 @@ def render_report(
         edges = np.linspace(t0, t1, NSEG + 1)
 
         good = 0
+        valid = 0
 
         for i in range(NSEG):
             m = (t >= edges[i]) & (t < edges[i + 1])
             if not np.any(m):
                 continue
 
-            mean_pwv = np.mean(pwv[m])
+            mean_pwv = np.nanmean(pwv[m])
+            if not np.isfinite(mean_pwv):
+                continue
+
+            valid += 1
 
             if mean_pwv < cfg.good_pwv_lim:
                 good += 1
 
-        good_pwv_time_hrs = total_time_hrs * (good / NSEG)
+        good_pwv_fraction_total = good / NSEG if NSEG > 0 else 0
+        good_pwv_fraction_valid = good / valid if valid > 0 else np.nan
+
+        good_pwv_time_hrs = total_time_hrs * good_pwv_fraction_total
+        valid_pwv_time_hrs = total_time_hrs * (valid / NSEG) if NSEG > 0 else 0
 
     else:
+        good = 0
+        valid = 0
+        good_pwv_fraction_total = 0
+        good_pwv_fraction_valid = np.nan
         good_pwv_time_hrs = 0
+        valid_pwv_time_hrs = 0
 
     cmb_good_pwv_time_hrs = np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cmb" and o.pwv < cfg.good_pwv_lim])) / 3600
-    cmb_all_pwv_time_hrs = np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cmb" and o.pwv])) / 3600
+    cmb_all_pwv_time_hrs = np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cmb" and np.isfinite(o.pwv)])) / 3600
     idle_good_pwv_time_hrs = good_pwv_time_hrs - cmb_good_pwv_time_hrs
+    idle_valid_pwv_time_hrs = valid_pwv_time_hrs - cmb_all_pwv_time_hrs
     idle_all_pwv_time_hrs = total_time_hrs - cmb_all_pwv_time_hrs
 
     # get number of 20 min gaps (det setup time) and longest gap between obs_ids with obs type
@@ -521,20 +559,72 @@ def render_report(
             "Longest Gap Between Obs (hrs)": np.round(longest_gap / 3600, 2),
             "Time Spent on CMB Observations (hrs)": np.round(np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cmb"])) / 3600, 1),
             "Time Spent on Cal Observations (hrs)": np.round(np.sum(np.array([o.duration for o in unique_obs if o.obs_subtype == "cal"])) / 3600, 1),
-            f"Percentage of Time on CMB Observations (Any slot | PWV < {cfg.good_pwv_lim}):": np.round(100 * cmb_good_pwv_time_hrs / good_pwv_time_hrs, 2),
-            "Percentage of Time on CMB Observations (Any slot):": np.round(100 * cmb_all_pwv_time_hrs / total_time_hrs, 2),
-            f"Percentage of Time spent not observing CMB (Any slot | PWV < {cfg.good_pwv_lim}):": np.round(100 * idle_good_pwv_time_hrs / good_pwv_time_hrs, 2),
-            "Percentage of Time spent not observing CMB (Any slot):": np.round(100 * idle_all_pwv_time_hrs / total_time_hrs, 2),
+            f"Percentage of Time on CMB Observations (Any slot | Good PWV < {cfg.good_pwv_lim}) [%]:": np.round(100 * cmb_good_pwv_time_hrs / good_pwv_time_hrs, 2) if good_pwv_time_hrs > 0 else np.nan,
+            "Percentage of Time on CMB Observations (Any slot | Valid PWV) [%]:": np.round(100 * cmb_all_pwv_time_hrs / valid_pwv_time_hrs, 2) if valid_pwv_time_hrs > 0 else np.nan,
+            "Percentage of Time on CMB Observations (Any slot) [%]:": np.round(100 * cmb_all_pwv_time_hrs / total_time_hrs, 2),
+            f"Percentage of Time spent not observing CMB (Any slot | Good PWV < {cfg.good_pwv_lim}) [%]:": np.round(100 * idle_good_pwv_time_hrs / good_pwv_time_hrs, 2) if good_pwv_time_hrs > 0 else np.nan,
+            "Percentage of Time spent not observing CMB (Any slot | Valid PWV) [%]:": np.round(100 * idle_valid_pwv_time_hrs / valid_pwv_time_hrs, 2) if valid_pwv_time_hrs > 0 else np.nan,
+            "Percentage of Time spent not observing CMB (Any slot) [%]:": np.round(100 * idle_all_pwv_time_hrs / total_time_hrs, 2),
             "Average Duration of CMB Observations (hrs)": np.round(np.nanmean(v) / 3600, 2) if (v := [o.duration for o in unique_obs if o.obs_subtype == "cmb"]) else 0,
             "Average Duration of Cal Observations (hrs)": np.round(np.nanmean(v) / 3600, 2) if (v := [o.duration for o in unique_obs if o.obs_subtype == "cal"]) else 0,
             "Average Obs PWV (mm)": np.round(np.nanmean([o.pwv for o in unique_obs]), 3),
             "Median Obs PWV (mm)": np.round(np.nanmedian([o.pwv for o in unique_obs]), 3),
             "Stddev Obs PWV (mm)": np.round(np.nanstd([o.pwv for o in unique_obs]), 3),
+            f"Good PWV Fraction of Total Time (PWV < {cfg.good_pwv_lim}) [%]": np.round(100 * good_pwv_fraction_total, 2),
+            f"Good PWV Fraction of Valid PWV Time (PWV < {cfg.good_pwv_lim}) [%]": np.round(100 * good_pwv_fraction_valid, 2),
         }
     }
 
+    calibration_days = {
+        dt.datetime.fromtimestamp(
+            o.start_time,
+            tz=dt.timezone.utc,
+        ).date()
+        for o in unique_obs
+        if o.obs_subtype == "cal"
+    }
+
+    jinja_data["general_stats"]["Days with Calibration Observations"] = len(
+        calibration_days
+    )
+
     if cfg.platform in ["satp1", "satp2", "satp3"]:
-        jinja_data["general_stats"]["Time Spent on Wiregrid Measurements (hrs)"] = np.round(np.sum(np.array([o.duration for o in unique_obs if "wiregrid" in o.obs_tags])) / 3600, 1)
+        jinja_data["general_stats"]["Time Spent on Wiregrid Measurements (hrs)"] = np.round(
+            np.sum(
+                np.array([
+                    o.duration
+                    for o in unique_obs
+                    if "wiregrid" in o.obs_tags
+                ])
+            ) / 3600,
+            1,
+        )
+
+        report_days = set()
+        day = start.replace(
+            hour=0,
+            minute=0,
+            second=0,
+            microsecond=0,
+        )
+
+        while day < stop:
+            report_days.add(day.date())
+            day += dt.timedelta(days=1)
+
+        wiregrid_days = {
+            dt.datetime.fromtimestamp(
+                o.start_time,
+                tz=dt.timezone.utc,
+            ).date()
+            for o in unique_obs
+            if "wiregrid" in o.obs_tags
+        }
+
+        jinja_data["general_stats"]["Days without Wiregrid Measurement"] = len(
+            report_days - wiregrid_days
+        )
+
     elif cfg.platform == "lat":
         jinja_data["general_stats"]["Time Spent on Stimulator Measurements (hrs)"] = np.round(np.sum(np.array([o.duration for o in unique_obs if "stimulator" in o.obs_tags])) / 3600, 1)
 
@@ -565,6 +655,7 @@ def main(
     overwrite_cov_map: Optional[bool] = None,
     load_source_footprints: Optional[bool] = None,
     make_cov_map: Optional[bool] = None,
+    map_res_arcmin: Optional[float] = None,
     nproc: int = 1
 ) -> None:
 
@@ -583,6 +674,7 @@ def main(
             overwrite_cov_map=overwrite_cov_map,
             load_source_footprints=load_source_footprints,
             make_cov_map=make_cov_map,
+            map_res_arcmin=map_res_arcmin,
         )
 
 if __name__ == '__main__':
