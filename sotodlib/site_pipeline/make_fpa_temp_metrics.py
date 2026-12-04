@@ -112,37 +112,19 @@ TOCO_EL = np.array(
 )
 
 
-def exe_p2p_ana_load(ctx, iobs):
-    ws = "ws0"
-    if "satp2" in iobs:
-        band = "f220"
-    else:
-        band = "f090"
-    for i, iws in zip(iobs.split("_")[-1], ws):
-        if i == 0:
-            pass
-        else:
-            ws = iws
-            break
-    meta = ctx.get_meta(
-        iobs,
-        dets={
-            "wafer.type": "OPTC",
-            "wafer_slot": "ws0",
-            "wafer.bandpass": band,
-        },
-    )
-    meta.restrict("dets", meta.det_info.det_id == meta.det_info.det_id[0])
-    aman = ctx.get_obs(meta)
+def load_aman(ctx, iobs):
+    meta = ctx.get_meta(iobs)
+    aman = ctx.get_obs(meta, no_signal=True)
 
     _ = tod_ops.flags.get_turnaround_flags(aman, t_buffer=2, truncate=True)
-    if len(aman.timestamps) > 4000 * 2000:
-        logger.info("Skip this data due to the data length is > 4000*200.")
+    if aman.samps.count > 4000 * 300:
+        logger.info("Skip this data due to the data length is > 4000*300.")
+        logger.info(aman.samps.count)
         return np.nan, np.nan, np.nan, np.nan
     return aman
 
 
-def load_az_temp(aman, hk_cfg):
+def load_az_temp(aman, cfg):
     """Load HK azimuth and FPA temperature data and add it to ``aman``.
 
     The HK data are linearly interpolated onto ``aman.timestamps`` and wrapped
@@ -157,12 +139,12 @@ def load_az_temp(aman, hk_cfg):
             order azimuth setpoint, azimuth error, corrected azimuth, FPA
             temperature.
     """
-    hk_cfg = dict(hk_cfg)
-    keys = hk_cfg.pop("fields")
-    cfg = hkdb.HkConfig.from_dict(hk_cfg)
 
+    keys = cfg["fields"]
+    cfg = cfg["hk"]
+    hk_cfg = hkdb.HkConfig.from_dict(cfg)
     spec = hkdb.LoadSpec(
-        cfg=cfg,
+        cfg=hk_cfg,
         fields=keys,
         start=float(aman.timestamps[0]),
         end=float(aman.timestamps[-1]),
@@ -200,7 +182,7 @@ def make_binning(sigs, rs, r_bins):
     }
 
 
-# Keys returned by _bin_scan_stats, in the order they appear in exe_azbin output.
+# Keys returned by bin_scan_stats, in the order they appear in exe_azbin output.
 _BINNED_KEYS = (
     "rcount",
     "lcount",
@@ -215,7 +197,7 @@ _BINNED_KEYS = (
 )
 
 
-def _bin_scan_stats(aman, az_deg, az_bin, mask):
+def bin_scan_stats(aman, az_deg, az_bin, mask):
     """Bin FPA temperature and azimuth error by azimuth for each scan direction.
 
     Args:
@@ -268,15 +250,15 @@ def exe_azbin(
     Returns:
         tuple: ``(ret, aman)``. ``ret`` is a dict holding, for each of the
             three trimmings, the trimmed ``fp``, ``az_deg`` and
-            ``timestamps`` arrays plus the :func:`_bin_scan_stats` outputs;
+            ``timestamps`` arrays plus the :func:`bin_scan_stats` outputs;
             ``ret["az"]`` is the azimuth bin array. ``aman`` is the loaded
             observation.
     """
-    aman = exe_p2p_ana_load(ctx, iobs)
+    aman = load_aman(ctx, iobs)
     load_az_temp(aman, hk_cfg)
     az_deg = aman.boresight.az / DEG
-    azmax = round(np.max(az_deg), 1)
-    azmin = round(np.min(az_deg), 1)
+    azmax = np.max(az_deg)
+    azmin = np.min(az_deg)
     az_bin = np.arange(azmin, azmax, 0.2)
 
     # Samples away from the scan ends, and samples within ``cut`` of them.
@@ -295,7 +277,7 @@ def exe_azbin(
         ret[f"fp{suffix}"] = aman.fptemp[mask]
         ret[f"az_deg{suffix}"] = az_deg[mask]
         ret[f"timestamps{suffix}"] = aman.timestamps[mask]
-        binned = _bin_scan_stats(aman, az_deg, az_bin, mask)
+        binned = bin_scan_stats(aman, az_deg, az_bin, mask)
         for key in _BINNED_KEYS:
             ret[f"{key}{suffix}"] = binned[key]
 
@@ -332,7 +314,6 @@ def ana1(df):
         for sfx in suffixes
     }
 
-    n = 0
     for i in tqdm(range(len(df))):
         iret = df["ret"][i]
         idxs = np.round(iret["az"] / 0.2).astype(int)
@@ -341,26 +322,26 @@ def ana1(df):
             np.add.at(a["count"], idxs, np.nan_to_num(count))
             for k in stats:
                 np.add.at(a[k], idxs, np.nan_to_num(iret[f"{side}{k}{sfx}"] * count))
-        n += 1
-    logger.info(f"Number of observation that went into this plots = {n}")
+    logger.info(f"Number of observation that went into this plots = {len(df)}")
 
-    # NOTE: the "mc" quantities are not accumulated yet, so the
-    # corresponding columns are 0 (NaN in empty bins).
-    zeros = np.zeros(azbins.shape)
     # NOTE: the standard errors of both scan directions are divided by the
     # left-scan counts.
-    err_counts = acc["l", ""]["count"]
+    # err_counts_l = acc["l", ""]["count"]
+    # err_counts_r = acc["r", ""]["count"]
+
+    err_counts = {
+        "l": acc["l", ""]["count"],
+        "r": acc["r", ""]["count"],
+    }
 
     dfm = pd.DataFrame()
     dfm["az"] = azbins
     for side in "lr":
         a = acc[side, ""]
         counts = a["count"]
-        dfm[f"{side}mc"] = zeros / counts * 1e3
         dfm[f"{side}fp"] = a["fp"] / counts * 1e3
         dfm[f"{side}az"] = a["aze"] / counts * 60
 
-        dfm[f"{side}mcs"] = np.sqrt((zeros / counts - (zeros / counts) ** 2)) * 1e3
         dfm[f"{side}fps"] = (
             np.sqrt((a["fp_sqre"] / counts - (a["fp"] / counts) ** 2)) * 1e3
         )
@@ -368,9 +349,8 @@ def ana1(df):
             np.sqrt((a["aze_sqre"] / counts - (a["aze"] / counts) ** 2)) * 60
         )
 
-        dfm[f"{side}mce"] = dfm[f"{side}mcs"] / np.sqrt(err_counts)
-        dfm[f"{side}fpe"] = dfm[f"{side}fps"] / np.sqrt(err_counts)
-        dfm[f"{side}aze"] = dfm[f"{side}azs"] / np.sqrt(err_counts)
+        dfm[f"{side}fpe"] = dfm[f"{side}fps"] / np.sqrt(err_counts[side])
+        dfm[f"{side}aze"] = dfm[f"{side}azs"] / np.sqrt(err_counts[side])
 
     dfm["az1"] = dfm["az"].between(47, 91)
     dfm["az2"] = dfm["az"].between(109, 153)
@@ -379,7 +359,7 @@ def ana1(df):
     return dfm
 
 
-def _gaussian(x, amp, mu, sigma):
+def gaussian(x, amp, mu, sigma):
     """Unnormalized Gaussian, used to model the temperature-residual histogram.
 
     Args:
@@ -394,7 +374,7 @@ def _gaussian(x, amp, mu, sigma):
     return amp * np.exp(-((x - mu) ** 2) / (2 * sigma**2))
 
 
-def _fit_gaussian_to_residuals(variance, bins=10000):
+def fit_gaussian_to_residuals(variance, bins=10000):
     """Histogram temperature residuals and fit a Gaussian to the distribution.
 
     Args:
@@ -413,11 +393,11 @@ def _fit_gaussian_to_residuals(variance, bins=10000):
     hist_vals, bin_edges = np.histogram(variance, bins=bins, density=True)
     bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
     initial_guess = [np.max(hist_vals), np.mean(variance), np.std(variance)]
-    popt, _ = curve_fit(_gaussian, bin_centers, hist_vals, p0=initial_guess)
+    popt, _ = curve_fit(gaussian, bin_centers, hist_vals, p0=initial_guess)
     return popt, bin_centers, hist_vals
 
 
-def _gaussian_r_squared(popt, bin_centers, hist_vals):
+def gaussian_r_squared(popt, bin_centers, hist_vals):
     """Compute the R^2 goodness-of-fit for a Gaussian fit to a histogram.
 
     Args:
@@ -428,7 +408,7 @@ def _gaussian_r_squared(popt, bin_centers, hist_vals):
     Returns:
         float: Coefficient of determination (R^2) of the fit.
     """
-    fit_at_bins = _gaussian(bin_centers, *popt)
+    fit_at_bins = gaussian(bin_centers, *popt)
     ss_res = np.sum((hist_vals - fit_at_bins) ** 2)
     ss_tot = np.sum((hist_vals - np.mean(hist_vals)) ** 2)
     return 1 - ss_res / ss_tot
@@ -444,7 +424,7 @@ def dataframe_maker(
     me,
     de,
     tag=None,
-    scan_type="cmb",
+    sub_type="cmb",
 ):
     """Create azimuth-binned data for observations in a time range.
 
@@ -461,9 +441,8 @@ def dataframe_maker(
         ye (int): End year.
         me (int): End month.
         de (int): End day.
-        platform (str): Telescope platform. Defaults to satp1.
         tag (str, optional): Observation tag to be entered. Defaults to None.
-        scan_type (str, optional): Observation subtype to select. Defaults to
+        sub_type (str, optional): Observation subtype to select. Defaults to
             'cmb'.
 
     Returns:
@@ -472,28 +451,23 @@ def dataframe_maker(
     """
     import pandas as pd  # local pandas import to pass check
 
-    scan_start = dtime.datetime(ys, ms, ds, 0, 0, 0, 0, tzinfo=dtime.timezone.utc)
-    scan_stop = dtime.datetime(
-        ye, me, de, date.hour, date.minute, 0, 0, tzinfo=dtime.timezone.utc
-    )
-    if tag is None:
-        query = {
-            "query_text": f"start_time > {scan_start.timestamp()} and start_time < {scan_stop.timestamp()}",
-        }
-    else:
-        query = {
-            "tags": [f"{tag}=1"],
-            "query_text": f"start_time > {scan_start.timestamp()} and start_time < {scan_stop.timestamp()}",
-        }
+    scan_start = dtime.datetime(ys, ms, ds, tzinfo=dtime.timezone.utc)
+    scan_stop = dtime.datetime(ye, me, de, 23, 59, tzinfo=dtime.timezone.utc)
+
+    query = {
+        "query_text": f"start_time > {scan_start.timestamp()} and start_time < {scan_stop.timestamp()} and subtype == '{sub_type}'",
+    }
+    if tag is not None:
+        query["tags"] = [f"{tag}=1"]
 
     obslist = ctx.obsdb.query(**query)
 
     obss = []
     for iobs in obslist:
-        if ctx.obsdb.get(iobs["obs_id"], tags=True)["subtype"] == scan_type:
-            tags = ctx.obsdb.get(iobs["obs_id"], tags=True)["tags"]
-            logger.info(f"{iobs['obs_id']}: {tags}")
-            obss.append(iobs["obs_id"])
+        tags = ctx.obsdb.get(iobs["obs_id"], tags=True)["tags"]
+        logger.info(f"{iobs['obs_id']}: {tags}")
+        obss.append(iobs["obs_id"])
+    logger.info(f"Number of CMB obs : {len(obss)} ")
 
     rows = []
     for iobs in tqdm(obss):
@@ -504,7 +478,7 @@ def dataframe_maker(
                 hk_cfg,
             )
             dt = dtime.datetime.fromtimestamp(
-                int(iobs.split("_")[1]), tz=dtime.timezone.utc
+                ctx.obsdb.get(iobs)["start_time"], tz=dtime.timezone.utc
             )
             rows.append({"obsid": iobs, "dt": dt, "ret": ret})
         except Exception:
@@ -571,18 +545,18 @@ def get_fpa_metrics(df, setpoint=75):
             variance = residuals - np.median(residuals)  # variance of residual, in mK
 
             try:
-                popt, bin_centers, hist_vals = _fit_gaussian_to_residuals(variance)
+                popt, bin_centers, hist_vals = fit_gaussian_to_residuals(variance)
             except RuntimeError:
                 logger.error(f"Fit failed for index {df['ret'][idx]}")
                 continue
 
             amp, mu, sigma = popt
             fwhm = 2.355 * sigma
-            r_squared = _gaussian_r_squared(popt, bin_centers, hist_vals)
+            r_squared = gaussian_r_squared(popt, bin_centers, hist_vals)
 
             # Evaluate fit
             x_fit = np.linspace(bin_centers.min(), bin_centers.max(), 500)
-            y_fit = _gaussian(x_fit, *popt)
+            y_fit = gaussian(x_fit, *popt)
 
             # Calculate P2P with turnaround only data
             az = df["ret"][idx]["az"]
@@ -1198,12 +1172,54 @@ def main(
     with open(config) as f:
         configs = yaml.safe_load(f)
 
+    if "platform" in configs.keys():
+        platform = configs["platform"]
+
     settings = PLATFORM_SETTINGS[platform]
     ctx = core.Context(configs["ctx_path"])
     setpoint = settings["setpoint"]
+
+    # Set args
+    if "ys" in configs.keys():
+        if configs["ys"] == "yesterday":
+            ys = (date - dtime.timedelta(days=1)).year
+        else:
+            ys = configs["ys"]
+    if "ms" in configs.keys():
+        if configs["ms"] == "yesterday":
+            ms = (date - dtime.timedelta(days=1)).month
+        else:
+            ms = configs["ms"]
+    if "ds" in configs.keys():
+        if configs["ds"] == "yesterday":
+            ds = (date - dtime.timedelta(days=1)).day
+        else:
+            ds = configs["ds"]
+
+    if "ye" in configs.keys():
+        if configs["ye"] == "today":
+            ye = date.year
+        else:
+            ye = configs["ye"]
+    if "me" in configs.keys():
+        if configs["me"] == "today":
+            me = date.month
+        else:
+            me = configs["me"]
+    if "de" in configs.keys():
+        if configs["de"] == "today":
+            de = date.day
+        else:
+            de = configs["de"]
+
+    if "tag" in configs.keys():
+        tag = configs["tag"]
+
+    print(f"Date Range is : {ys}-{ms}-{ds} to {ye}-{me}-{de}")
+
     dfm, df = dataframe_maker(
         ctx,
-        hk_cfg=configs["hk"],
+        hk_cfg=configs,
         ys=ys,
         ms=ms,
         ds=ds,
