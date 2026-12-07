@@ -207,14 +207,8 @@ def apply_pointing_jitter(job, otherargs, runargs, data):
 
     """
     log = toast.utils.Logger.get()
-    log.debug("HENRY CHECKPOINT: Inside apply_pointing_jitter function (sotodlib/toast/workflows/pointing.py line 220)")
-
     # Configured operators for this job
     job_ops = job.operators
-    if not job_ops.pointing_jitter.enabled:
-        log.debug("HENRY CHECKPOINT: workflows/pointing line 227 Pointing jitter operator is DISABLED. Skipping pointing jitter operator.")
-        return
-
     job_ops.pointing_jitter.boresight_azel = defaults.boresight_azel
     job_ops.pointing_jitter.boresight_radec = defaults.boresight_radec
     # We don't want to overwrite the original boresight as the original boresight is what
