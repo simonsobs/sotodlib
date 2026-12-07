@@ -51,6 +51,8 @@ pixell.fft.engine = "fftw"
 
 def simulate_data(job, otherargs, runargs, data):
     log = toast.utils.Logger.get()
+    # apply the pointing offset/jitter before simulating
+    wrk.apply_pointing_jitter(job, otherargs, runargs, data)
 
     wrk.simulate_atmosphere_signal(job, otherargs, runargs, data)
 

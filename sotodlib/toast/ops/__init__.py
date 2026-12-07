@@ -31,3 +31,4 @@ from .trend_cut import DetTrendCuts
 from .intensity_templates import IntensityTemplates
 from .dark_templates import DarkTemplates
 from .housekeeping_templates import HouseKeepingTemplates
+from .pointing_jitter import PointingJitter

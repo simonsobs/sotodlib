@@ -360,6 +360,10 @@ operators in toast.
    :members:
    :noindex:
 
+.. autoclass:: sotodlib.toast.ops.PointingJitter
+   :members:
+   :noindex:
+
 
 Data Reduction Operators
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
