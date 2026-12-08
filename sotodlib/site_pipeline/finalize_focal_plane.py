@@ -21,7 +21,7 @@ from scipy.cluster import vq
 from scipy.optimize import minimize
 from so3g.proj import quat
 from sotodlib.coords import optics as op
-from sotodlib.coords.fp_containers import (
+from sotodlib.coords.fpc_old import (
     FocalPlane,
     OpticsTube,
     Receiver,
@@ -307,7 +307,9 @@ def _load_ctx(config, obsfile):
         tel = aman.obs_info.telescope_flavor
         if ot == "stp1":
             ot = "st1"
-        ws = [w1 if w1 != "ws." else w2 for w1, w2 in zip(aman.det_info.wafer_slot, aman.det_info.wafer.wafer_slot)]
+        ws = aman.det_info.wafer_slot
+        if "wafer_slot" in aman.det_info.wafer:
+            ws = [w1 if w1 != "ws." else w2 for w1, w2 in zip(aman.det_info.wafer_slot, aman.det_info.wafer.wafer_slot)]
         sid = aman.det_info.stream_id
         ufm = aman.det_info.wafer.array
         dat = np.column_stack([[tel]*len(ws), [ot]*len(ws), ws, sid, ufm]).tolist()
