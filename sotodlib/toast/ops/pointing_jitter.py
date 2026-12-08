@@ -15,30 +15,36 @@ import astropy.units as u
 
 @trait_docs
 class PointingJitter(Operator):
-    """
-    Operator that adds a simulated jitter to the telescope pointing.
+    """Operator that adds a simulated jitter to the telescope pointing.
 
-    There are two different methods for applying jitter (specified by method arg)
-    - tangent-plane / Cartesian coordinates (method='tangent')
-    - radial coordinates (method='radial')
+    There are two different methods for applying jitter, selected with the
+    ``method`` argument:
 
-    1. The tangent-plane / Cartesian method:
-        * \u0394_lon = -\u03c3_az Z_az - Asin(f t)
-        * \u0394_lat = \u03c3_el Z_el + Asin(f t)
-        * \u0394_psi = \u03c3_psi Z_psi
+    - tangent-plane / Cartesian coordinates (``method='tangent'``)
+    - radial coordinates (``method='radial'``)
 
-    2. The radial method: This jitter is defined as a
-    radial offset in az el coordinates using a Box-Muller transform.
-    Where the radial and angular components are drawn from Uniform'
-    distributions as follows:
-        * r = \u03c3_r  \u221a(-2 ln(U_2))
-        * \u03b8 = 2 \u03c0 U_1
+    **Tangent-plane / Cartesian method**
 
-    And the deflections in lon, lat, psi coordinates are thus:
-        * \u0394_lon = r cos(\u03b8)
-        * \u0394_lat = r sin(\u03b8)
-        * \u0394_psi = \u03c3_psi * Z_1
+    The deflections are:
 
+    - Δ_lon = -σ_az Z_az - A sin(f t)
+    - Δ_lat = σ_el Z_el + A sin(f t)
+    - Δ_psi = σ_psi Z_psi
+
+    **Radial method**
+
+    This jitter is defined as a radial offset in az/el coordinates using a
+    Box-Muller transform, where the radial and angular components are drawn
+    from uniform distributions as follows:
+
+    - r = σ_r √(-2 ln(U_2))
+    - θ = 2π U_1
+
+    The deflections in lon, lat, psi coordinates are then:
+
+    - Δ_lon = r cos(θ)
+    - Δ_lat = r sin(θ)
+    - Δ_psi = σ_psi Z_1
     """
 
     API = Int(0, help="Internal interface version for this operator")
