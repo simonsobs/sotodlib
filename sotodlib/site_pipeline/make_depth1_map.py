@@ -2,6 +2,7 @@ import os
 import time
 import calendar
 import warnings
+import json
 from argparse import ArgumentParser
 
 import numpy as np
@@ -21,7 +22,6 @@ def get_parser(parser=None):
     parser.add_argument(
         "--config-file",
         type=str,
-        default=None,
         help="Path to mapmaker config.yaml file",
     )
 
@@ -47,7 +47,7 @@ def get_parser(parser=None):
     parser.add_argument("-v", "--verbose", action="count")
     parser.add_argument("-q", "--quiet", action="count")
     parser.add_argument(
-        "--cont", action="store_true", default=False, help="continue a run"
+        "--cont", action="store_true", help="continue a run"
     )
     parser.add_argument("-@", "--center-at", type=str)
     parser.add_argument("-w", "--window", type=float)
@@ -62,7 +62,7 @@ def get_parser(parser=None):
     parser.add_argument(
         "-d", "--downsample", type=int, help="Downsample TOD by this factor"
     )
-    parser.add_argument("--cut-type", type=str, default="full", help="Cut type: full or poly")
+    parser.add_argument("--cut-type", type=str, help="Cut type: full or poly")
     parser.add_argument("--maxiter", type=int, help="Maximum number of iterative steps")
     parser.add_argument("-T", "--tiled", type=int)
     parser.add_argument(
@@ -78,10 +78,10 @@ def get_parser(parser=None):
         help="number of tasks per group. By default it is 1, but can be higher if you want more than one MPI job working on a depth-1 map, e.g. if you don't have enough memory for so many MPI jobs",
     )
     parser.add_argument(
-        "--rhs", action="store_true", default=False, help="Save the rhs maps"
+        "--rhs", action="store_true", help="Save the rhs maps"
     )
     parser.add_argument(
-        "--bin", action="store_true", default=False, help="Save the bin maps"
+        "--bin", action="store_true", help="Save the bin maps"
     )
     parser.add_argument(
         "--srcsamp",
@@ -108,6 +108,26 @@ def get_parser(parser=None):
         help='Change current time for running with update-delay. Time in UTC and format %%Y-%%m-%%d %%H:%%M:%%S.',
     )
     return parser
+
+
+def log_tile_occupancy(signal_map, comm, L, pre="", nobs=0):
+    """Log how many map tiles each rank holds for a tiled SignalMap.
+
+    """
+    geo_work = signal_map.geo_work
+    geo_own = signal_map.rhs.geometry
+    # Pixels per map, and bytes per pixel for rhs + div + hits
+    work_pix = int(np.sum(geo_work.npixs[geo_work.active]))
+    own_pix = int(np.sum(geo_own.npixs[geo_own.active]))
+    ncomp = signal_map.ncomp
+    bytes_per_pix = (ncomp + ncomp**2 + 1) * np.dtype(signal_map.dtype).itemsize
+    L.debug(
+        f"{pre} Tiles rank {comm.rank:4d}/{comm.size}: nobs {nobs:3d} "
+        f"work {geo_work.nactive:5d}/{geo_own.ntile} tiles "
+        f"({work_pix * bytes_per_pix / 2**20:8.1f} MB) "
+        f"owned {geo_own.nactive:5d}/{geo_own.ntile} tiles "
+        f"({own_pix * bytes_per_pix / 2**20:8.1f} MB)"
+    )
 
 
 def make_depth1_map(
@@ -210,10 +230,13 @@ def make_depth1_map(
         del obs, pmap, Nt, obs_time_rhs
         nobs_kept += 1
 
+    nobs_kept_local = nobs_kept
     nobs_kept = comm.allreduce(nobs_kept)
     if nobs_kept == 0:
         raise d1u.DataMissing("All data cut")
     mapmaker.prepare()
+    if signal_map.tiled:
+        log_tile_occupancy(signal_map, comm, L, pre=pre, nobs=nobs_kept_local)
     # mapmaker doesn't know about time_rhs, so handle it manually
     if signal_map.tiled:
         time_rhs = tilemap.redistribute(time_rhs, comm)
@@ -275,6 +298,8 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
     # Set up logging.
     L = mapmaking.init(level=mapmaking.DEBUG, rank=comm.rank)
 
+    if comm.rank == 0:
+        L.debug(f"Depth1 mapmaker config: {args}")
     # set up the preprocessing
     preproc = _get_config(args["preprocess_config"])
 
@@ -316,6 +341,20 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
         freq=args["freq"],
         per_tube=True,
     )
+
+    if comm.rank == 0:
+        for key in obskeys:
+            pid, tube, band = (str(k) for k in key)
+            record = {
+                "period": int(pid),
+                "tube": tube,
+                "band": band,
+                "obs": [
+                    {"obs_id": str(o), "wafer": str(w), "band": str(b)} for o, w, b, i in obslists[key]
+                ],
+            }
+            L.debug(f"Obslist per Depth1 map: {json.dumps(record)}")
+
 
     for oi in range(comm_inter.rank, len(obskeys), comm_inter.size):
         pid, detset, band = obskeys[oi]
