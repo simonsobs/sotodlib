@@ -18,7 +18,7 @@ import matplotlib.pyplot as plt
 import matplotlib.cm as cm
 
 from sotodlib.coords.helpers import _valid_arg
-from sotodlib.site_pipeline import util as sp_util
+from sotodlib.site_pipeline import utils as sp_util
 from sotodlib import core
 from sotodlib.coords import pointing_model as pm
 from sotodlib.coords import fp_containers as fpc
