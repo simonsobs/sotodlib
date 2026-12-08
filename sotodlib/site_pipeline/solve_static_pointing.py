@@ -214,7 +214,6 @@ def _fit_round(
     res = minimize(
         scaled_objective,
         x0 / scales,
-        # method="L-BFGS-B",
         method="powell",
         bounds=scaled_bounds,
         **kwargs,
@@ -1226,7 +1225,6 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
         old_chisq = chisq
         system.nuisance_params.compute_transforms(system, i == 0)
         system.set_thaw(True)
-        # system.set_freeze(True)
         tot_cut = system.cut_outliers(cfg.outlier_sigma, cfg.hard_cutoff)
         chisq = system.chisq
         logger.info(
@@ -1452,7 +1450,9 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
     fpc.make_manifestdb(
         system, "transformed", os.path.join(data_dir, "focal_plane.sqlite"), outfile
     )
-    fpc.make_pm_manifestdb(system, os.path.join(data_dir, "pointing_model.sqlite"), outfile)
+    fpc.make_pm_manifestdb(
+        system, os.path.join(data_dir, "pointing_model.sqlite"), outfile
+    )
 
     # Run MCMC if we want
     if cfg.mcmc_steps > 0:

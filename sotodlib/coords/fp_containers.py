@@ -248,22 +248,26 @@ def _create_group(f, path, overwrite=True) -> h5py.Group:
     return f.create_group(path)
 
 
-def gamma_fit(src, dst):
+def gamma_fit(
+    src: Float[np.ndarray, "n"], dst: Float[np.ndarray, "n"]
+) -> tuple[float, float]:
     """
     Fit the transformation for gamma.
     Note that the periodicity here assumes things are in radians.
 
-    Arguments:
+    Parameters
+    ----------
+    src : Float[np.ndarray, "n"]
+        Source gamma in radians
+    dst : Float[np.ndarray, "n"]
+        Destination gamma in radians
 
-        src: Source gamma in radians
-
-        dst: Destination gamma in radians
-
-    Returns:
-
-       scale: Scale applied to src
-
-       shift: Shift applied to scale*src
+    Returns
+    -------
+    scale : float
+        Scale applied to src
+    shift: float
+        Shift applied to scale*src
     """
 
     def _gamma_min(pars, src, dst):
@@ -623,44 +627,15 @@ class NuisanceParams:
         return rev_mapping
 
     def compute_transforms(self, system: PointingSystem, template: bool = False):
-        r"""
+        """
         Take in a system after a round of fitting and compute the nuisance transforms needed
         to make a clean focal plane. If there are existing nuisance transforms we assume that
         they were used to compute the current `pm_data` values and will be included in the net transform.
 
         We want to compute the transforms that reduce the obs-obs variance on `pm_data` without changing
-        the average boresight pointing. To start lets assume we have `pm_data` and `pm_transform` for each `FocalPlane`
-        and `cm_transform` for each `Receiver`. This we then compute `obs_transform` which is the common mode of `pm_transform`
-        for all `FocalPlane`s in a given observation.
-        The transform that then lines up `pm_data` along obs (relative to the boresight) is:
-
-        $$
-        T_{\mathrm{nuisance}} = \left(T_{\mathrm{obs}} \circ T_{\mathrm{cm}}^{-1}\right)^{-1}
-        $$
-
-        if we have some existing `nuisance_transform` then it was already included in
-
-        $$
-        \texttt{pm\_data} = T_{\mathrm{nuisance,old}}(\texttt{pointing\_model(data)})
-        $$
-
-        so the new nuisance transform should chain them as
-
-        $$
-        T_{\mathrm{nuisance}} = T_{\mathrm{nuisance,new}} \circ T_{\mathrm{nuisance,old}}
-        $$
-
-        giving us:
-
-        $$
-        \begin{aligned}
-        \texttt{pm\_data}
-        &= T_{\mathrm{nuisance}}(\texttt{pointing\_model(data)}) \\
-        &= (T_{\mathrm{nuisance,new}} \circ T_{\mathrm{nuisance,old}})
-        (\texttt{pointing\_model(data)}) \\
-        &= T_{\mathrm{nuisance,new}}(\texttt{pm\_data\_old})
-        \end{aligned}
-        $$
+        the average boresight pointing. We do this by aligning the set of `pm_data` for a given observation group
+        and then align it to the set of `parent.data` or `parent.template`. You typically only want to align to
+        the template if this is hte first iteration of an iterative blind fit.
 
         This function does assume that all `FocalPlane`s in an obs are in the same `Receiver`.
         If this is not true you set up some config wrong and should figure it out.
@@ -668,10 +643,9 @@ class NuisanceParams:
         Parameters
         ----------
         system : PointingSystem
-            System after a round of fitting, containing the focal plane pointing
-            transforms (`pm_transform`) and receiver common-mode transforms
-            (`cm_transform`).
-
+            System containing the focal plane pointing and pointing models.
+        template : bool, default: False
+            If True then fit against the templates rather than data.
 
         Raises
         ------
@@ -1321,7 +1295,8 @@ class DetectorOffsets:
         )
 
     def save(self, f: h5py.File, path: str, overwrite: bool = True):
-        """Save detector offsets to an HDF5 ResultSet.
+        """
+        Save detector offsets to an HDF5 ResultSet.
 
         The ResultSet contains one row per detector with columns for the
         detector ID, coordinate values, and split. Coordinate column names
@@ -1369,7 +1344,8 @@ class DetectorOffsets:
 
     @classmethod
     def load(cls, f: h5py.File, path: str) -> Self:
-        """Load detector offsets from an HDF5 ResultSet.
+        """
+        Load detector offsets from an HDF5 ResultSet.
 
         Parameters
         ----------
@@ -1752,6 +1728,9 @@ class FocalPlane:
         ----------
         static : bool
             What to set `self.static` to after freezing.
+        optimizer : bool
+            If True only freeze the fields of a measurement needed for fitting.
+            This is just `pm_data`.
         """
         self.static = True
         self._pm_data_stat = self._pm_data_dyn
@@ -1954,7 +1933,6 @@ class FocalPlane:
             wmsk = np.asarray(f[f"{path}/wmsk"])
         else:
             wmsk = np.isfinite(weights) * (weights > 0)
-        # wmsk = np.isfinite(weights) * (weights > 0)
 
         pm_idx = cast(int, group.attrs["pm_idx"])
         fp = cls(
@@ -2994,6 +2972,8 @@ class PointingSystem:
         ----------
         static : bool
             The value to set `static` to for all relevent children.
+        optimizer : bool, default: False
+            If True only freeze the fields of a measurement needed for fitting.
         """
         for rx in self.receivers:
             for ot in rx.optics_tubes:
@@ -3016,6 +2996,8 @@ class PointingSystem:
         ----------
         static : bool
             The value to set `static` to for all relevent children.
+        thaw_meas : Optional[list[str]], default: None
+            If provided only thaw those measurements with those meas_ids.
         """
         for rx in self.receivers:
             for ot in rx.optics_tubes:
@@ -3066,15 +3048,6 @@ class PointingSystem:
             for fp in ot.focal_planes
             for meas in fp.focal_planes
         ]
-
-        # futures = [
-        #     executor.submit(_get_pm, meas)
-        #     for meas in all_meas
-        # ]
-        # wait(futures)
-
-        # for meas, future in zip(all_meas, futures):
-        #     meas._pm_data_stat = future.result()
 
         results = executor.map(_get_pm, all_meas)
 
@@ -3211,6 +3184,9 @@ class PointingSystem:
         executor : Executor
             Executor used to evaluate `_pm_data_dyn` concurrently.
             See `warm_pm_data` for details.
+        thaw_meas : Optional[list[str]], default: None
+            If provided only thaw those measurements with those meas_ids.
+            This is useful when fitting nuisance for only some measurements.
 
         Returns
         -------
@@ -3270,6 +3246,9 @@ class PointingSystem:
         executor : Executor
             Executor used to evaluate `_pm_data_dyn` concurrently.
             See `warm_pm_data` for details.
+        thaw_meas : Optional[list[str]], default: None
+            If provided only thaw those measurements with those meas_ids.
+            This is useful when fitting nuisance for only some measurements.
 
         Returns
         -------

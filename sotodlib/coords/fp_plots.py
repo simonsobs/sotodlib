@@ -20,6 +20,8 @@ from .fp_containers import (
     Receiver,
 )
 
+_ = mpl_scatter_density
+
 
 def plot_detector_offsets(
     ax: mpl.axes._axes.Axes,  # type: ignore
@@ -80,11 +82,6 @@ def plot_receiver_templates(
         Directory in which to save the plots.
     fontsize : int, default=16
         Font size used for focal-plane labels.
-
-    Returns
-    -------
-    dict[str, matplotlib.figure.Figure]
-        Generated figures keyed by plot name.
     """
     outdir = os.path.join(output_dir, receiver.epoch, "nominal")
     os.makedirs(outdir, exist_ok=True)
@@ -299,11 +296,8 @@ def plot_optics_tube(
     row shows spatial scatter plots colored by the corresponding
     residual component.
 
-    Points sharing a location are separated into quarter-circle
-    offsets according to fp.template.split. Offsets are applied
-    in display coordinates and scaled to the scatter marker size,
-    leaving the residual calculations and radial distributions
-    unaffected.
+    Points sharing a location are separated into offset triangles
+    according to fp.template.split.
 
     Parameters
     ----------
@@ -364,7 +358,6 @@ def plot_optics_tube(
     labels = ["Xi", "Eta", "Total"]
 
     unique_splits = np.unique(split)
-    # markers = ["CARETLEFT", "CARETRIGHT", "CARETUP", "CARETDOWN"]
     split_markers = {s: (i % 4) + 4 for i, s in enumerate(unique_splits)}
 
     fig, axes = plt.subplots(2, 3, figsize=figsize)  # , constrained_layout=True)
@@ -418,7 +411,7 @@ def plot_optics_tube(
         Line2D(
             [],
             [],
-            marker=marker,
+            marker=marker,  # type: ignore
             linestyle="None",
             color="black",
             markersize=7,
