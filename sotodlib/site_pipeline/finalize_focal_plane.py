@@ -427,7 +427,12 @@ def _apply_pointing_model(config, aman):
     ancil.wrap("el_enc", np.rad2deg(aman.pointing.el))
     ancil.wrap("roll_enc", np.rad2deg(aman.pointing.roll))
     ancil.wrap("boresight_enc", -1*np.rad2deg(aman.pointing.roll)) # for SATs
-    bs = func(aman, params, ancil, False)
+    roll = aman.pointing.roll
+    if config["pointing_model"].get("use_cent_roll", False):
+        ancil.roll_enc = aman.obs_info.roll_center*np.ones(len(aman.pointing.az)) # for SATs
+        ancil.boresight_enc = -1*aman.obs_info.roll_center*np.ones(len(aman.pointing.az)) # for SATs
+        roll = np.deg2rad(ancil.roll_enc)
+    bs, _ = func(None, pointing_model=params, ancil=ancil, focal_plane_template=aman.pointing)
     q_fp = quat.rotation_xieta(aman.pointing.xi, aman.pointing.eta)
     have_gamma = False
     if "gamma" in aman.pointing:
@@ -442,10 +447,10 @@ def _apply_pointing_model(config, aman):
             have_gamma = True
 
     xi, eta, gamma = quat.decompose_xieta(
-        ~quat.euler(2, bs.roll)
-        * ~quat.rotation_lonlat(-bs.az, bs.el)
+        ~quat.euler(2, bs.roll) # type: ignore
+        * ~quat.rotation_lonlat(-bs.az, bs.el) # type: ignore
         * quat.rotation_lonlat(-1 * aman.pointing.az, aman.pointing.el)
-        * quat.euler(2, (not config["pointing_model"].get("force_zero_roll", False)) * aman.pointing.roll)
+        * quat.euler(2, (not config["pointing_model"].get("force_zero_roll", False)) * roll)
         * q_fp
     )
 
