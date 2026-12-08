@@ -41,7 +41,7 @@ logger = init_logger(__name__, "finalize_focal_plane: ")
 metadata.loader.logger.setLevel(logging.ERROR)
 
 
-def _create_db(filename, per_obs, obs_ids, start_time, stop_time):
+def _create_db(filename, per_obs, obs_ids, start_time, stop_time, stream_id = False):
     if per_obs:
         if len(obs_ids) != 1:
             raise ValueError(f"Running in per_obs mode but {len(obs_ids)} found!")
@@ -56,7 +56,10 @@ def _create_db(filename, per_obs, obs_ids, start_time, stop_time):
         os.makedirs(os.path.dirname(filename), exist_ok=True)
 
     scheme = metadata.ManifestScheme()
-    scheme.add_exact_match("dets:wafer.array")
+    if stream_id:
+        scheme.add_exact_match("dets:stream_id")
+    else:
+        scheme.add_exact_match("dets:wafer.array")
     if per_obs:
         scheme.add_exact_match("obs:obs_id")
     else:
@@ -608,6 +611,7 @@ def main():
             obs_ids=obs_ids,
             start_time=config["start_time"],
             stop_time=config["stop_time"],
+            stream_id=config.get("stream_id_mdb", False),
         )
         rx = Receiver()
         if config.get("in_place", True):
@@ -674,7 +678,7 @@ def main():
                 )
 
             focal_plane = FocalPlane.empty(
-                template, ufm, ws, len(amans), config=cfg_str
+                template, stream_id if config.get("stream_id_mdb", False) else ufm, ws, len(amans), config=cfg_str
             )
             if focal_plane.template is None:
                 raise ValueError("Template is somehow None")
@@ -1021,14 +1025,17 @@ def main():
             if group in f:
                 del f[group]
             f.create_group(group)
-            receiver.save(f, (db, base), group)
+            receiver.save(f, (db, base, config.get("stream_id_mdb", False)), group)
 
             # Make a dummy for the non-matched array in LF
             outdt = [ ("dets:det_id", 'U8'), ("xi", np.float32), ("eta", np.float32), ("gamma", np.float32), ("padded", np.bool_), ]
             fake = np.zeros((1,), outdt)
             fake[0] = ("NO_MATCH", np.nan, np.nan, np.nan, True)
             write_dataset(ResultSet.from_friend(fake), f, "fake", True)
-            entry = {"dets:wafer.array": "", "dataset": "fake"}
+            if config.get("stream_id_mdb", False):
+                entry = {"dets:stream_id": "", "dataset": "fake"}
+            else:
+                entry = {"dets:wafer.array": "", "dataset": "fake"}
             entry.update(base) # type: ignore
             db.add_entry(entry, filename=os.path.basename(f.filename), replace=True)
         obsfile.write("\n"+"\n".join(obs_ids))

@@ -322,7 +322,10 @@ class FocalPlane:
             f[f"{group}/focal_plane"],
             {"wafer_slot": str(self.wafer_slot), "measured_gamma": self.have_gamma},
         )
-        entry = {"dets:wafer.array": self.stream_id, "dataset": f"{group}/focal_plane"}
+        if db_info[2]:
+            entry = {"dets:stream_id": self.stream_id, "dataset": f"{group}/focal_plane"}
+        else:
+            entry = {"dets:wafer.array": self.stream_id, "dataset": f"{group}/focal_plane"}
         entry.update(db_info[1])
         db_info[0].add_entry(entry, filename=os.path.basename(f.filename), replace=True)
 
