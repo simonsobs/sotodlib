@@ -4,9 +4,11 @@ from typing import Optional
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
+import mpl_scatter_density
 import numpy as np
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
 from scipy.stats import binned_statistic
 
 from .fp_containers import (
@@ -203,6 +205,7 @@ def plot_ufm(
     output_dir: str,
     figsize: tuple[float, float] = (12, 6),
     with_pm: bool = True,
+    with_template: bool = False,
 ):
     """
     Plot the UFM focal-plane fit and residual distribution.
@@ -218,8 +221,10 @@ def plot_ufm(
     with_pm : bool, default: True
         If True then use `pm_data` if `False` use `data`.
         Only matters for `FocalPlane`.
+    with_template : bool, default: False
+        If True also plot the untransformed template.
     """
-    wmsk = np.isfinite(focal_plane.weights) * (focal_plane.weights > 0)
+    wmsk = focal_plane.wmsk
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize, constrained_layout=True)
     data = focal_plane.data
     transformed = focal_plane.transformed
@@ -228,14 +233,15 @@ def plot_ufm(
         transformed = focal_plane.pm_transformed
 
     # Plot focal-plane pointing.
-    plot_detector_offsets(
-        ax1,
-        focal_plane.template,
-        color="blue",
-        alpha=0.4,
-        label="template",
-        marker="P",
-    )
+    if with_template:
+        plot_detector_offsets(
+            ax1,
+            focal_plane.template,
+            color="blue",
+            alpha=0.4,
+            label="template",
+            marker="P",
+        )
     plot_detector_offsets(
         ax1,
         transformed,
@@ -279,15 +285,25 @@ def plot_ufm(
 
 
 def plot_optics_tube(
-    ot: OpticsTube, output_dir, figsize: tuple[float, float] = (12, 6), bins: int = 50
+    ot: OpticsTube,
+    output_dir,
+    figsize: tuple[float, float] = (20, 14),
+    bins: int = 50,
 ):
     """
-    Plot radial residuals for the fitted focal-plane collections in an optics tube.
+    Plot xi, eta, and norm residuals for fitted focal-plane
+    collections in an optics tube.
 
-    The signed residual is the projection of `transformed.xyz - data.xyz`
-    onto the radial direction defined by `transformed.xyz`. Positive
-    values indicate an outward radial residual, while negative values
-    indicate an inward radial residual.
+    The top row shows residuals as a function of radial distance
+    from the optical axis, with binned median profiles. The bottom
+    row shows spatial scatter plots colored by the corresponding
+    residual component.
+
+    Points sharing a location are separated into quarter-circle
+    offsets according to fp.template.split. Offsets are applied
+    in display coordinates and scaled to the scatter marker size,
+    leaving the residual calculations and radial distributions
+    unaffected.
 
     Parameters
     ----------
@@ -295,15 +311,16 @@ def plot_optics_tube(
         OpticsTube containing fitted FocalPlaneCollection objects.
     output_dir : str
         Directory in which to save the plot.
-    figsize : tuple[float, float], default=(12, 6)
+    figsize : tuple[float, float], default=(18, 10)
         Figure dimensions in inches.
     bins : int, default=50
-        Number of radial bins used for the median residual profile.
+        Number of radial bins used for the median residual profiles.
     """
-    dists = []
-    xis = []
-    etas = []
+
     arcsec_per_rad = np.rad2deg(1.0) * 3600
+    radii, xis, etas = [], [], []
+    dxi_all, deta_all, norm_all, splits = [], [], [], []
+
     for fp in ot.focal_planes:
         if fp.pad:
             continue
@@ -311,69 +328,108 @@ def plot_optics_tube(
         transformed = fp.transformed
         xi = transformed.xyz[:, 0]
         eta = transformed.xyz[:, 1]
-        dxi = transformed.xyz[:, 0] - data.xyz[:, 0]
-        deta = transformed.xyz[:, 1] - data.xyz[:, 1]
+        dxi = xi - data.xyz[:, 0]
+        deta = eta - data.xyz[:, 1]
         radius = np.hypot(xi, eta)
-        valid = (
-            np.isfinite(fp.weights)
-            * (fp.weights > 0)
-            * np.isfinite(xi)
-            * np.isfinite(eta)
-            * np.isfinite(dxi)
-            * np.isfinite(deta)
-            * (radius > 0)
-        )
+        valid = np.isfinite(dxi) * np.isfinite(deta) * fp.wmsk
         if not np.any(valid):
             continue
-        radial_residual = (dxi[valid] * xi[valid] + deta[valid] * eta[valid]) / radius[
-            valid
-        ]
-        dists.append(radial_residual * arcsec_per_rad)
+
+        radii.append(radius[valid])
         xis.append(xi[valid])
         etas.append(eta[valid])
-    if not dists:
+        dxi_all.append(dxi[valid] * arcsec_per_rad)
+        deta_all.append(deta[valid] * arcsec_per_rad)
+        norm_all.append(np.hypot(dxi[valid], deta[valid]) * arcsec_per_rad)
+        splits.append(fp.template.split[valid])
+
+    if not radii:
         return None
 
-    dist = np.hstack(dists)
+    radius = np.hstack(radii)
     xi = np.hstack(xis)
     eta = np.hstack(etas)
-    radius = np.hypot(xi, eta)
-    finite = (
-        np.isfinite(dist) * np.isfinite(radius) * np.isfinite(xi) * np.isfinite(eta)
-    )
-    dist = dist[finite]
-    xi = xi[finite]
-    eta = eta[finite]
-    radius = radius[finite]
-    if len(dist) == 0:
+    dxi = np.hstack(dxi_all)
+    deta = np.hstack(deta_all)
+    norm = np.hstack(norm_all)
+    split = np.hstack(splits)
+
+    finite = np.isfinite(radius) * np.isfinite(norm)
+    radius, xi, eta = radius[finite], xi[finite], eta[finite]
+    dxi, deta, norm, split = dxi[finite], deta[finite], norm[finite], split[finite]
+    if len(radius) == 0:
         return None
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize, constrained_layout=True)
-    dist_avg, edges, _ = binned_statistic(radius, dist, statistic="median", bins=bins)
-    radius_bins = 0.5 * (edges[:-1] + edges[1:])
-    ax1.scatter(radius, dist, s=6, alpha=0.1)
-    ax1.plot(radius_bins, dist_avg, color="black", linewidth=2, label="Median")
-    ax1.axhline(0, color="gray", linewidth=1)
-    limit = np.nanpercentile(np.abs(dist), 95)
-    if np.isfinite(limit) and limit > 0:
-        ax1.set_ylim(-limit, limit)
-    ax1.set_xlabel("Radius (rad)")
-    ax1.set_ylabel("Signed radial residual (arcseconds)")
-    ax1.legend()
+    residuals = [dxi, deta, norm]
+    labels = ["Xi", "Eta", "Total"]
 
-    color_limit = np.nanpercentile(np.abs(dist), 99)
-    cf = None
-    if len(dist) >= 3 and np.isfinite(color_limit) and color_limit > 0:
-        cf = ax2.scatter(
-            xi, eta, c=dist, s=10, vmin=-color_limit, vmax=color_limit, cmap="coolwarm"
+    unique_splits = np.unique(split)
+    # markers = ["CARETLEFT", "CARETRIGHT", "CARETUP", "CARETDOWN"]
+    split_markers = {s: (i % 4) + 4 for i, s in enumerate(unique_splits)}
+
+    fig, axes = plt.subplots(2, 3, figsize=figsize)  # , constrained_layout=True)
+    for i, (residual, label) in enumerate(zip(residuals, labels)):
+        ax_top, ax_bottom = axes[0, i], axes[1, i]
+
+        residual_avg, edges, _ = binned_statistic(
+            radius, residual, statistic="median", bins=bins
         )
-    if cf is not None:
-        fig.colorbar(cf, ax=ax2, label='Radial residual (")')
-    ax2.set_aspect("equal")
-    ax2.set_xlabel("Xi (rad)")
-    ax2.set_ylabel("Eta (rad)")
-    fig.suptitle(ot.name)
+        radius_bins = 0.5 * (edges[:-1] + edges[1:])
 
+        ax_top.scatter(radius, residual, s=5, alpha=0.1, rasterized=True)
+        ax_top.plot(
+            radius_bins, residual_avg, color="black", linewidth=2, label="Median"
+        )
+        ax_top.axhline(0, color="gray", linewidth=1)
+
+        limit = np.nanpercentile(np.abs(residual), 95)
+        if np.isfinite(limit) and limit > 0:
+            ax_top.set_ylim((0, limit) if label == "Total" else (-limit, limit))
+
+        ax_top.set_xlabel("Radius (rad)")
+        ax_top.set_ylabel(f'{label} Residual (")')
+        ax_top.legend()
+
+        color_limit = np.nanpercentile(np.abs(residual), 99)
+        if not np.isfinite(color_limit) or color_limit <= 0:
+            color_limit = 1e-10
+
+        cf = None
+        for s, marker in split_markers.items():
+            mask = split == s
+            cf = ax_bottom.scatter(
+                xi[mask],
+                eta[mask],
+                c=residual[mask],
+                s=10,
+                marker=marker,
+                cmap="viridis" if label == "Total" else "coolwarm",
+                vmin=0 if label == "Total" else -color_limit,
+                vmax=color_limit,
+            )
+
+        if cf is not None:
+            fig.colorbar(cf, ax=ax_bottom, label=f"{label} residual (arcsec)")
+        ax_bottom.set_aspect("equal")
+        ax_bottom.set_xlabel("Xi (rad)")
+        ax_bottom.set_ylabel("Eta (rad)")
+
+    legend_handles = [
+        Line2D(
+            [],
+            [],
+            marker=marker,
+            linestyle="None",
+            color="black",
+            markersize=7,
+            label=s,
+        )
+        for s, marker in split_markers.items()
+    ]
+    fig.legend(handles=legend_handles, loc="lower center", ncol=len(legend_handles))
+    fig.tight_layout(rect=(0, 0.08, 1, 1))
+
+    fig.suptitle(ot.name)
     os.makedirs(output_dir, exist_ok=True)
     fig.savefig(os.path.join(output_dir, f"{ot.name}.png"), bbox_inches="tight")
     plt.close(fig)
@@ -435,7 +491,7 @@ def plot_receiver(
     all_splits = set()
     neighbors = {}
     for fp in focal_planes:
-        valid = np.isfinite(fp.weights) * (fp.weights > 0)
+        valid = fp.wmsk
         splits = sorted(np.unique(np.asarray(fp.template.split)[valid]), key=str)
         all_splits.update(splits)
         for split in splits:
@@ -479,6 +535,7 @@ def plot_receiver(
             * (fp.weights > 0)
             * np.isfinite(transformed[:, 0])
             * np.isfinite(transformed[:, 1])
+            * fp.wmsk
         )
         for split in np.unique(splits):
             msk = valid * (splits == split)
@@ -502,11 +559,11 @@ def plot_receiver(
         return None
     all_residuals = np.concatenate(all_residuals)
     max_diff = np.nanpercentile(np.abs(all_residuals), percentile)
-
     if not np.isfinite(max_diff) or max_diff <= 0:
         max_diff = np.nanmax(np.abs(all_residuals))
     if not np.isfinite(max_diff) or max_diff <= 0:
         max_diff = 1.0
+    max_diff *= 1.25
 
     x = np.concatenate(all_x)
     y = np.concatenate(all_y)
@@ -520,14 +577,8 @@ def plot_receiver(
         dx = 1.0
     if dy <= 0:
         dy = 1.0
-    xlims = (
-        xmin - 0.05 * dx,
-        xmax + 0.05 * dx,
-    )
-    ylims = (
-        ymin - 0.05 * dy,
-        ymax + 0.05 * dy,
-    )
+    xlims = (xmin - 0.05 * dx, xmax + 0.05 * dx)
+    ylims = (ymin - 0.05 * dy, ymax + 0.05 * dy)
 
     fig, axs = plt.subplots(
         nrows,
@@ -538,15 +589,8 @@ def plot_receiver(
         sharey=True,
         constrained_layout=True,
     )
-    contour_levels = np.linspace(
-        -max_diff,
-        max_diff,
-        levels,
-    )
-    norm = Normalize(
-        vmin=-max_diff,
-        vmax=max_diff,
-    )
+    contour_levels = np.linspace(-max_diff, max_diff, levels)
+    norm = Normalize(vmin=-max_diff, vmax=max_diff)
     for col, title in enumerate(titles):
         axs[0, col].set_title(
             title,
@@ -661,31 +705,43 @@ def plot_displacements(
         Figure dimensions in inches.
     """
     os.makedirs(output_dir, exist_ok=True)
+
+    x0 = np.asarray(x0)
+    y0 = np.asarray(y0)
     dx = np.asarray(dx) * plot_scale
     dy = np.asarray(dy) * plot_scale
-    nobs = len(dx)
-    for name, color_data in colorbys:
-        fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
 
-        if name is None:
-            ax.quiver(
-                x0,
-                y0,
-                dx,
-                dy,
-                angles="xy",
-                scale_units="xy",
-            )
-            title = f"{title_prefix} Observation Displacements"
-            fname = f"{filename_prefix}_displacements.png"
-        else:
+    nobs = len(dx)
+
+    for name, color_data in colorbys:
+
+        if name is not None:
             if color_data is None:
                 raise ValueError(f"{name} specified without data")
+            color_data = np.asarray(color_data)
             if len(color_data) != nobs:
                 raise ValueError(
                     f"{name}: expected {nobs} values but got {len(color_data)}"
                 )
-            q = ax.quiver(
+            finite_data = color_data[np.isfinite(color_data)]
+            if len(finite_data) == 0:
+                raise ValueError(f"{name}: no finite values available")
+
+            norm = Normalize(vmin=np.min(finite_data), vmax=np.max(finite_data))
+            cmap = "viridis"
+            fig = plt.figure(figsize=figsize, constrained_layout=True)
+            gs = fig.add_gridspec(
+                3,
+                2,
+                height_ratios=[1, 1, 1],
+            )
+            gs_top = gs[:2, :].subgridspec(1, 2, width_ratios=[1, 0.04], wspace=0.05)
+            ax_q = fig.add_subplot(gs_top[0, 0])
+            cax = fig.add_subplot(gs_top[0, 1])
+            ax_xi = fig.add_subplot(gs[2, 0])
+            ax_eta = fig.add_subplot(gs[2, 1])
+
+            q = ax_q.quiver(
                 x0,
                 y0,
                 dx,
@@ -693,22 +749,38 @@ def plot_displacements(
                 color_data,
                 angles="xy",
                 scale_units="xy",
-                cmap="viridis",
+                cmap=cmap,
+                norm=norm,
             )
-            fig.colorbar(q, ax=ax, label=name)
-            title = (
-                f"{title_prefix} Observation Displacements by {name}\n" f"{scale_str}"
-            )
+            ax_q.set_xlabel("Xi (rad)")
+            ax_q.set_ylabel("Eta (rad)")
+            ax_q.set_aspect("equal")
+
+            ax_xi.scatter(color_data, 3600 * np.rad2deg(dx / plot_scale), alpha=0.5)
+            ax_xi.set_ylabel('Xi (")')
+            ax_xi.set_xlabel(name)
+            ax_xi.grid(alpha=0.3)
+
+            ax_eta.scatter(color_data, 3600 * np.rad2deg(dy / plot_scale), alpha=0.5)
+            ax_eta.set_ylabel('Eta (")')
+            ax_eta.set_xlabel(name)
+            ax_eta.grid(alpha=0.3)
+
+            fig.colorbar(q, cax=cax, label=name)
+            title = f"{title_prefix} Observation Displacements by {name}\n{scale_str}"
+            fig.suptitle(title)
             fname = f"{filename_prefix}_displacements_{name}.png"
-        ax.set_title(title)
-        ax.set_xlabel("Xi (rad)")
-        ax.set_ylabel("Eta (rad)")
-        ax.set_aspect("equal")
-        fig.savefig(
-            os.path.join(output_dir, fname),
-            dpi=200,
-            bbox_inches="tight",
-        )
+
+        else:
+            fig, ax_q = plt.subplots(figsize=(14, 14), constrained_layout=True)
+            ax_q.quiver(x0, y0, dx, dy, angles="xy", scale_units="xy")
+            ax_q.set_title(f"{title_prefix} Observation Displacements\n{scale_str}")
+            ax_q.set_xlabel("Xi (rad)")
+            ax_q.set_ylabel("Eta (rad)")
+            ax_q.set_aspect("equal")
+            fname = f"{filename_prefix}_displacements.png"
+
+        fig.savefig(os.path.join(output_dir, fname), dpi=200)
         plt.close(fig)
 
 
@@ -753,15 +825,14 @@ def plot_receiver_displacements(
                 continue
             xc, yc = fp.template.center[:2]
             for meas in fp.focal_planes:
-                msk = np.isfinite(meas.weights) & (meas.weights > 0)
-                if np.sum(msk) == 0:
+                if np.sum(meas.wmsk) == 0:
                     continue
-                disp_x = np.nanmedian(
-                    meas.pm_transformed.xyz[msk, 0] - fp.transformed.xyz[msk, 0]
-                )
-                disp_y = np.nanmedian(
-                    meas.pm_transformed.xyz[msk, 1] - fp.transformed.xyz[msk, 1]
-                )
+                if meas.pm_transformed.center is None or fp.transformed.center is None:
+                    continue
+                disp_x = meas.pm_transformed.center[0] - fp.transformed.center[0]
+                disp_y = meas.pm_transformed.center[1] - fp.transformed.center[1]
+                if np.sum(meas.wmsk) < 10:
+                    disp_x, disp_y = np.nan, np.nan
                 x0.append(xc)
                 y0.append(yc)
                 dx.append(disp_x)
@@ -827,8 +898,7 @@ def plot_receiver_nuisance_displacements(
                 continue
             xc, yc = fp.template.center[:2]
             for meas in fp.focal_planes:
-                msk = np.isfinite(meas.weights) * (meas.weights > 0)
-                if np.sum(msk) == 0:
+                if np.sum(meas.wmsk) == 0:
                     continue
                 x0.append(xc)
                 y0.append(yc)
@@ -928,8 +998,7 @@ def plot_receiver_nuisance_transform_displacements(
                 continue
             xc, yc = fp.template.center[:2]
             for meas in fp.focal_planes:
-                msk = np.isfinite(meas.weights) & (meas.weights > 0)
-                if np.sum(msk) == 0:
+                if np.sum(meas.wmsk) == 0:
                     continue
                 _, transform = nuisance_params[meas.meas_id]
                 disp_x, disp_y = transform.shift[:2]
@@ -1025,14 +1094,13 @@ def plot_receiver_resid_vs_enc(
     for color, fp in zip(colors, focal_planes):
         added_label = False
         for meas in fp.focal_planes:
-            valid = np.isfinite(meas.weights) * (meas.weights > 0)
-            if np.sum(valid) == 0:
+            if np.sum(meas.wmsk) == 0:
                 continue
 
             enc = np.rad2deg(meas.enc.xyz)
             for row, resid_idx in enumerate(resid_indices):
                 resid = meas.fpc_resid[:, resid_idx] * 180 * 3600 / np.pi
-                valid_row = valid * np.isfinite(resid)
+                valid_row = meas.wmsk * np.isfinite(resid)
                 if np.sum(valid_row) == 0:
                     continue
                 for col in range(3):
@@ -1087,15 +1155,22 @@ def plot_receiver_residuals(
     output_dir: str,
     bins: int = 100,
     percentile: float = 99,
-    figsize: tuple[float, float] = (16, 5),
+    figsize: tuple[float, float] = (12, 10),
     dpi: int = 180,
+    data: bool = False,
 ):
     """
-    Plot histograms of all focal-plane collection residuals in a system.
+    Plot focal-plane collection residuals for a receiver.
 
-    Residuals from all measurements are collected across all receivers,
-    optics tubes, and focal-plane collections. Only detectors with
-    finite, positive weights are included.
+    The figure contains:
+      - Upper left: eta residual histogram (horizontal)
+      - Upper right: xi vs eta residual scatter
+      - Lower left: residual norm histogram
+      - Lower right: xi residual histogram (vertical)
+    The eta and xi histograms share their respective residual
+    ranges with the scatter plot.
+    Only detectors with finite, positive weights are included.
+    Gamma residuals are not plotted.
 
     Parameters
     ----------
@@ -1106,84 +1181,159 @@ def plot_receiver_residuals(
     bins : int, default=100
         Number of histogram bins.
     percentile : float, default=99
-        Percentile of the absolute residual distribution used to limit
-        the histogram range.
-    figsize : tuple[float, float], default=(16, 5)
+        Percentile of the absolute residual distribution used to
+        determine the common histogram range.
+    figsize : tuple[float, float], default=(12, 10)
         Figure dimensions in inches.
     dpi : int, default=180
         Resolution used when saving the figure.
+    data : bool, default=False
+        If True, use data residuals; otherwise use template residuals.
     """
     arcsec_per_rad = 180 * 3600 / np.pi
-    residuals = [[], [], [], []]
+
+    xi_residuals = []
+    eta_residuals = []
+    norm_residuals = []
+    scatter_xi = []
+    scatter_eta = []
+
     for ot in receiver.optics_tubes:
         for fp in ot.focal_planes:
             if fp.pad:
                 continue
             for meas in fp.focal_planes:
-                valid = np.isfinite(meas.weights) * (meas.weights > 0)
-                if not np.any(valid):
-                    continue
-                resid = meas.fpc_resid * arcsec_per_rad
-                ndim = 3 - int(meas.fake_gamma)
-                for i in range(ndim):
-                    msk = valid * np.isfinite(resid[:, i])
-                    if np.any(msk):
-                        residuals[i].append(resid[msk, i])
+                resid = (meas.data_resid if data else meas.fpc_resid) * arcsec_per_rad
+                xi = resid[:, 0]
+                eta = resid[:, 1]
+                valid_xi = meas.wmsk * np.isfinite(xi)
+                valid_eta = meas.wmsk * np.isfinite(eta)
+                if np.any(valid_xi):
+                    xi_residuals.append(xi[valid_xi])
+                if np.any(valid_eta):
+                    eta_residuals.append(eta[valid_eta])
+                valid_scatter = valid_xi * valid_eta
+                if np.any(valid_scatter):
+                    scatter_xi.append(xi[valid_scatter])
+                    scatter_eta.append(eta[valid_scatter])
+                resid_norm = np.hypot(xi, eta)
+                valid_norm = meas.wmsk * np.isfinite(resid_norm)
+                if np.any(valid_norm):
+                    norm_residuals.append(resid_norm[valid_norm])
 
-                resid_norm = np.linalg.norm(resid[:, :ndim], axis=1)
-                msk = valid * np.isfinite(resid_norm)
-                if np.any(msk):
-                    residuals[3].append(resid_norm[msk])
-
-    residuals = [
-        np.concatenate(component) if component else np.array([])
-        for component in residuals
-    ]
-
-    components = [0, 1]
-    labels = ['Xi Residual (")', 'Eta Residual (")']
-    if len(residuals[2]) > 0:
-        components.append(2)
-        labels.append('Gamma Residual (")')
-    components.append(3)
-    labels.append('Residual Norm (")')
-    if not any(len(residuals[i]) > 0 for i in components):
+    xi = np.concatenate(xi_residuals)
+    eta = np.concatenate(eta_residuals)
+    norm = np.concatenate(norm_residuals)
+    scatter_xi = np.concatenate(scatter_xi)
+    scatter_eta = np.concatenate(scatter_eta)
+    if len(xi) == 0 or len(eta) == 0:
         return None
 
-    fig, axs = plt.subplots(
-        1, len(components), figsize=figsize, squeeze=False, constrained_layout=True
-    )
-    for ax, idx, label in zip(axs[0], components, labels):
-        data = residuals[idx]
-        if len(data) == 0:
-            continue
-
-        limit = np.nanpercentile(np.abs(data), percentile)
+    def get_limit(values):
+        if len(values) == 0:
+            return 0.0
+        limit = np.nanpercentile(np.abs(values), percentile)
         if not np.isfinite(limit) or limit <= 0:
-            limit = np.nanmax(np.abs(data))
-        if np.isfinite(limit) and limit > 0:
-            data = data[np.abs(data) <= limit]
-        ax.hist(data, bins=bins, histtype="stepfilled", alpha=0.7)
+            limit = np.nanmax(np.abs(values))
+        return limit if np.isfinite(limit) and limit > 0 else 0.0
 
-        if idx != 3:
-            ax.axvline(0, color="black", linestyle="--", linewidth=1)
+    limit = max(get_limit(xi), get_limit(eta), get_limit(norm))
+    if not np.isfinite(limit) or limit <= 0:
+        return None
+    xi_plot = xi[np.abs(xi) <= limit]
+    eta_plot = eta[np.abs(eta) <= limit]
+    norm_plot = norm[norm <= limit]
+    scatter_mask = (np.abs(scatter_xi) <= limit) * (np.abs(scatter_eta) <= limit)
+    scatter_xi = scatter_xi[scatter_mask]
+    scatter_eta = scatter_eta[scatter_mask]
 
-        median = np.median(data)
-        ax.axvline(
-            median,
+    fig = plt.figure(figsize=figsize, constrained_layout=True)
+    gs = fig.add_gridspec(2, 2)
+    ax_eta = fig.add_subplot(gs[0, 0])
+    ax_scatter = fig.add_subplot(gs[0, 1], projection="scatter_density")
+    ax_norm = fig.add_subplot(gs[1, 0])
+    ax_xi = fig.add_subplot(gs[1, 1])
+    hist_range = (-limit, limit)
+
+    ax_eta.hist(
+        eta_plot,
+        bins=bins,
+        range=hist_range,
+        orientation="horizontal",
+        histtype="stepfilled",
+        alpha=0.7,
+    )
+    ax_eta.set_ylim(hist_range)
+    ax_eta.set_ylabel('Eta Residual (")')
+    ax_eta.set_xlabel("Detectors")
+    eta_median = np.median(eta_plot)
+    ax_eta.axhline(
+        eta_median,
+        color="red",
+        linestyle="-",
+        linewidth=1.5,
+        label=f"Median: {eta_median:.3g}",
+    )
+    ax_eta.legend()
+
+    density = ax_scatter.scatter_density(
+        scatter_xi, scatter_eta, cmap="viridis", dpi=40
+    )
+    ax_scatter.set_xlim(hist_range)
+    ax_scatter.set_ylim(hist_range)
+    ax_scatter.set_aspect("equal", adjustable="box")
+    ax_scatter.set_xlabel('Xi Residual (")')
+    ax_scatter.set_ylabel('Eta Residual (")')
+    ax_scatter.axhline(0, color="black", linestyle="--", linewidth=0.8)
+    ax_scatter.axvline(0, color="black", linestyle="--", linewidth=0.8)
+
+    if len(norm_plot) > 0:
+        ax_norm.hist(
+            norm_plot, bins=bins, range=(0, limit), histtype="stepfilled", alpha=0.7
+        )
+        norm_median = np.median(norm_plot)
+        ax_norm.axvline(
+            norm_median,
             color="red",
             linestyle="-",
             linewidth=1.5,
-            label=f"Median: {median:.3g}",
+            label=f"Median: {norm_median:.3g}",
         )
-        ax.set_xlabel(label)
-        ax.set_ylabel("Detectors")
-        ax.legend()
+        ax_norm.legend()
+    ax_norm.set_xlim(0, limit)
+    ax_norm.set_xlabel('Residual Norm (")')
+    ax_norm.set_ylabel("Detectors")
 
-    fig.suptitle(f"{receiver.name} Residuals")
+    ax_xi.hist(
+        xi_plot,
+        bins=bins,
+        range=hist_range,
+        orientation="vertical",
+        histtype="stepfilled",
+        alpha=0.7,
+    )
+    ax_xi.set_xlim(hist_range)
+    ax_xi.set_xlabel('Xi Residual (")')
+    ax_xi.set_ylabel("Detectors")
+    xi_median = np.median(xi_plot)
+    ax_xi.axvline(
+        xi_median,
+        color="red",
+        linestyle="-",
+        linewidth=1.5,
+        label=f"Median: {xi_median:.3g}",
+    )
+    ax_xi.legend()
+
+    # Save figure
+    fig.colorbar(density, ax=ax_scatter, label="Point density")
+    fig.suptitle(f"{receiver.name} {'Data '*data}Residuals")
     os.makedirs(output_dir, exist_ok=True)
     fig.savefig(
-        os.path.join(output_dir, f"{receiver.name}_residuals.png"),
+        os.path.join(
+            output_dir,
+            f"{receiver.name}_{'data_'*data}residuals.png",
+        ),
         dpi=dpi,
         bbox_inches="tight",
     )

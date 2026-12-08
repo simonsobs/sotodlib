@@ -50,9 +50,54 @@ _COORDSYS_COLUMNS = {
     "ot": ("x_ot", "y_ot", "pol_ot"),
 }
 
-logger = logging.getLogger("solve_static_pointing")
+logger = logging.getLogger("solve_static_pointing: ")
 
 T = TypeVar("T")
+
+
+def make_pm_manifestdb(system: PointingSystem, db_path: str, h5_path: str):
+    """
+    Create a ManifestDB mapping `obs:timestamp -> pointing model`
+    for all pointing models contained in a PointingSystem.
+    Note that if an existing db is on disk this will delete it
+
+    Parameters
+    ----------
+    system : PointingSystem
+        System containing the pointing models.
+    db_path : str
+        Output sqlite database path.
+    h5_path : str
+        HDF5 file containing the saved templates.
+    """
+    if os.path.isfile(db_path):
+        os.remove(db_path)
+    scheme = metadata.ManifestScheme()
+    scheme.add_range_match("obs:timestamp")
+    scheme.add_data_field("dataset")
+    mdb = metadata.ManifestDb(scheme=scheme)
+    mdb.to_file(db_path)
+    mdb = metadata.ManifestDb(db_path)
+    h5_rel = os.path.relpath(
+        os.path.abspath(h5_path), os.path.dirname(os.path.abspath(db_path))
+    )
+    epoch_dict = {ep.name: ep for ep in system.era.epochs}
+    seen = set()
+    for pm_idx, pm in enumerate(system.pointing_models):
+        for epoch_name in pm.epoch.split("+"):
+            epoch = epoch_dict[epoch_name]
+            for cover in epoch.covers:
+                dataset = f"/pointing_models/{pm_idx}_{pm.epoch}"
+                key = (cover.start, cover.stop)
+                if key in seen:
+                    raise ValueError(
+                        f"Duplicate entry for range=({cover.start}, {cover.stop})"
+                    )
+                seen.add(key)
+                mdb.add_entry(
+                    {"obs:timestamp": (cover.start, cover.stop), "dataset": dataset},
+                    filename=h5_rel,
+                )
 
 
 def make_manifestdb(system: PointingSystem, field: str, db_path: str, h5_path: str):
@@ -188,7 +233,7 @@ def make_per_obs_manifestdb(
 def _add_attrs(dset, attrs):
     for k, v in attrs.items():
         if v is None:
-            logger.warning("Not adding attribute %s because it is None", k)
+            logger.debug("Not adding attribute %s because it is None", k)
             continue
         dset.attrs[k] = v
 
@@ -277,6 +322,11 @@ def _get_aff(
             getattr(self, template_name).xyz[msk, 2],
             getattr(self, data_name).xyz[msk, 2],
         )
+    else:
+        try:
+            to_ret.shift[-1] = to_ret.rot
+        except Exception as e:
+            logger.error(str(e))
     if self.autofreeze:
         setattr(self, attr_name, to_ret)
     return to_ret
@@ -572,7 +622,7 @@ class NuisanceParams:
             rev_mapping[idx] += [meas_id]
         return rev_mapping
 
-    def compute_transforms(self, system: PointingSystem):
+    def compute_transforms(self, system: PointingSystem, template: bool = False):
         r"""
         Take in a system after a round of fitting and compute the nuisance transforms needed
         to make a clean focal plane. If there are existing nuisance transforms we assume that
@@ -632,17 +682,17 @@ class NuisanceParams:
         rev_mapping = self.rev_mapping
         done_idx = set()
         for rx in system.receivers:
-            rx_aff_inv, rx_sft_inv = mt.invert_transform(
-                rx.cm_transform.affine, rx.cm_transform.shift
-            )
-            affs = {}
-            sfts = {}
+            srcs = {}
+            dsts = {}
             rx_ids = []
             for ot in rx.optics_tubes:
                 for fp in ot.focal_planes:
                     for meas in fp.focal_planes:
-                        affs[meas.meas_id] = meas.pm_transform.affine
-                        sfts[meas.meas_id] = meas.pm_transform.shift
+                        srcs[meas.meas_id] = meas.pm_data.xyz[meas.wmsk, :2]
+                        if template:
+                            dsts[meas.meas_id] = meas.parent.template.xyz[meas.wmsk, :2]
+                        else:
+                            dsts[meas.meas_id] = meas.parent.data.xyz[meas.wmsk, :2]
                         rx_ids += [meas.meas_id]
             rx_ids = np.array(rx_ids)
             for i, meas_ids in enumerate(rev_mapping):
@@ -655,16 +705,23 @@ class NuisanceParams:
                             f"Somehow obs_ids {meas_ids} are not all in the same Receiver!"
                         )
                     continue
-                cm_aff, cm_shift = mt.get_common_mode(
-                    [affs[mid] for mid in meas_ids],
-                    [sfts[mid] for mid in meas_ids],
-                    -2,
-                    True,
-                    fast=False,  # True,
-                )
-                n_aff, n_sft = mt.invert_transform(  # cm_aff, cm_shift)
-                    *mt.compose_transform(rx_aff_inv, rx_sft_inv, cm_aff, cm_shift)
-                )
+                n_aff = np.eye(3)
+                n_sft = np.zeros(3)
+                try:
+                    if template:
+                        _n_aff, _n_sft = mt.get_affine(
+                            np.vstack([srcs[m] for m in meas_ids]),
+                            np.vstack([dsts[m] for m in meas_ids]),
+                        )
+                    else:
+                        _n_aff, _n_sft = mt.get_affine(
+                            np.vstack([srcs[m] for m in meas_ids]),
+                            np.vstack([dsts[m] for m in meas_ids]),
+                        )
+                    n_aff[:2, :2] = _n_aff
+                    n_sft[:2] = _n_sft
+                except:
+                    logger.warning(meas_ids)
                 trf_old = self.transform_list[i]
                 n_aff, n_sft = mt.compose_transform(
                     trf_old.affine, trf_old.shift, n_aff, n_sft
@@ -880,10 +937,6 @@ class PointingModel:
             q_enc = det_enc_msk.q_enc
 
         err = np.inf
-        prev_err = np.inf
-        alpha = 1.0
-        prev_distortion = np.zeros_like(estimate)
-
         for _ in range(max_iter):
             fp.xi = estimate[:, 0]
             fp.eta = estimate[:, 1]
@@ -892,9 +945,7 @@ class PointingModel:
                 q_fp = quat.rotation_xieta(estimate[:, 0], estimate[:, 1])
             else:
                 fp.gamma = estimate[:, 2]
-                q_fp = quat.rotation_xieta(
-                    estimate[:, 0], estimate[:, 1], estimate[:, 2]  # type: ignore
-                )
+                q_fp = quat.rotation_xieta(estimate[:, 0], estimate[:, 1], estimate[:, 2])  # type: ignore
 
             bs, fp_corrected = apply_pointing_model(None, params_use, ancil, fp)
             bs = cast(AxisManager, bs)
@@ -912,49 +963,26 @@ class PointingModel:
                 return to_ret
 
             if meas.fake_gamma:
-                dx = fp_corrected.xi - fp.xi
-                dy = fp_corrected.eta - fp.eta
-
-                distortion = np.column_stack((dx, dy))
-                resid = np.column_stack(
-                    (
-                        fp_corrected.xi - fp_target.xi,
-                        fp_corrected.eta - fp_target.eta,
-                    )
-                )
+                corrected = np.column_stack((fp_corrected.xi, fp_corrected.eta))
+                target = np.column_stack((fp_target.xi, fp_target.eta))
             else:
-                dx = fp_corrected.xi - fp.xi
-                dy = fp_corrected.eta - fp.eta
-                dg = fp_corrected.gamma - fp.gamma
-
-                distortion = np.column_stack((dx, dy, dg))
-                resid = np.column_stack(
-                    (
-                        fp_corrected.xi - fp_target.xi,
-                        fp_corrected.eta - fp_target.eta,
-                        fp_corrected.gamma - fp_target.gamma,
-                    )
+                corrected = np.column_stack(
+                    (fp_corrected.xi, fp_corrected.eta, fp_corrected.gamma)
                 )
-
-            err = np.sqrt(np.nanmean(np.sum(resid * resid, axis=1)))
-
-            if err > prev_err:
-                alpha *= 0.5
-                distortion = prev_distortion
-            else:
-                alpha = min(1.0, alpha * 1.2)
-                prev_distortion = distortion.copy()
-                prev_err = err
-
+                target = np.column_stack((fp_target.xi, fp_target.eta, fp_target.gamma))
+            resid = corrected - target
+            err = np.sqrt(np.nanmean(np.sum(resid**2, axis=1)))
             if err < tol:
+                if meas.fake_gamma:
+                    gamma = np.zeros_like(xi)
                 to_ret.xyz[meas.wmsk] = np.column_stack((xi, eta, gamma))
                 to_ret.xyz = mt.apply_transform(to_ret.xyz, ntrf.affine, ntrf.shift)
                 return to_ret
-
-            estimate -= alpha * distortion
+            estimate = target - (corrected - estimate)
 
         raise RuntimeError(
-            f"Pointing-model inversion did not converge after {max_iter} iterations (error={err:.3e} rad)."
+            f"Pointing-model inversion did not converge after "
+            f"{max_iter} iterations (error={err:.3e} rad)."
         )
 
     def save(self, f: h5py.File, path: str, overwrite: bool = True):
@@ -1455,6 +1483,8 @@ class FocalPlane:
         Residuals between `pm_data` and `pm_transformed`.
     fpc_resid : Float[np.ndarray, "ndet 3"]
         Residuals between `pm_data` and `fpc_transformed`.
+    data_resid : Float[np.ndarray, "ndet 3"]
+        Residuals between `pm_data` and `parent.data`.
     template : DetectorOffsets
         Reference detector layout used as the transform source on sky.
         Provided by `parent`.
@@ -1511,6 +1541,10 @@ class FocalPlane:
             self.__dict__.pop("template_msk", None)
             self.__dict__.pop("weights_msk", None)
         return super().__setattr__(name, value)
+
+    @property
+    def valid(self) -> Bool[np.ndarray, "ndet"]:
+        return np.all(np.isfinite(self.pm_data.xyz[:, :2]), axis=1)
 
     @property
     def template(self) -> DetectorOffsets:
@@ -1694,7 +1728,7 @@ class FocalPlane:
 
         # ~1 sigma cut
         weights[weights < 0.61] = 0
-        valid_msk *= weights == 0
+        valid_msk *= (weights > 0) * np.isfinite(weights)
 
         return cls(
             name,
@@ -1778,7 +1812,7 @@ class FocalPlane:
 
     @property
     def fpc_transformed(self) -> DetectorOffsets:
-        return self.parent.transformed 
+        return self.parent.transformed
 
     @property
     def resid(self):
@@ -1791,6 +1825,29 @@ class FocalPlane:
     @property
     def fpc_resid(self):
         return self.pm_data.xyz - self.fpc_transformed.xyz
+
+    @property
+    def data_resid(self):
+        return self.pm_data.xyz - self.parent.data.xyz
+
+    @property
+    def data_transform(self) -> Transform:
+        to_ret = Transform.identity()
+        wmsk = self.wmsk
+        if np.sum(wmsk) < 4:
+            return to_ret
+        rot, sft = mt.get_rigid(
+            self.pm_data.xyz[wmsk, :2], self.parent.template.xyz[wmsk, :2]
+        )
+        to_ret.shift[:2] = sft
+        to_ret.affine[:2, :2] = rot
+        if not self.fake_gamma:
+            to_ret.affine[-1, -1], to_ret.shift[-1] = gamma_fit(
+                self.pm_data.xyz[wmsk, 2], self.parent.template.xyz[wmsk, 2]
+            )
+        else:
+            to_ret.shift[-1] = to_ret.rot
+        return to_ret
 
     def save(
         self,
@@ -1897,7 +1954,7 @@ class FocalPlane:
             wmsk = np.asarray(f[f"{path}/wmsk"])
         else:
             wmsk = np.isfinite(weights) * (weights > 0)
-        wmsk = np.isfinite(weights) * (weights > 0)
+        # wmsk = np.isfinite(weights) * (weights > 0)
 
         pm_idx = cast(int, group.attrs["pm_idx"])
         fp = cls(
@@ -1962,8 +2019,8 @@ class FocalPlaneCollection:
     focal_planes : list[FocalPlane]
         Individual focal-plane measurements to combine. All measurements
         must contain the same detector set and detector ordering.
-    template : DetectorOffsets
-        Reference detector layout used as the transform source.
+    optics_template : DetectorOffsets
+        Reference detector layout used as the transform source based on optics sims.
     template_fp : DetectorOffsets
         Reference detector layout used as the transform source in focal
         plane coordinates.
@@ -1972,6 +2029,8 @@ class FocalPlaneCollection:
         coordinates.
     transform_corr: DetectorOffsets
         A per-det correction applied after `transform`.
+    data_template : DetectorOffsets
+        Reference detector layout used as the transform source based on real data.
     static : bool
         If True, return values from the frozen static fields instead of
         recomputing them.
@@ -1985,6 +2044,9 @@ class FocalPlaneCollection:
     fake_gamma : bool
         If True, ignore gamma when fitting transforms, effectively treating
         the focal plane as two-dimensional.
+    use_data : bool
+        If `True` use `data_template` as the template.
+        If not use `optics_template`.
     parent : OpticsTube
         The OT that this FocalPlane belongs to.
     data : DetectorOffsets
@@ -2020,14 +2082,16 @@ class FocalPlaneCollection:
 
     name: str
     focal_planes: list[FocalPlane]
-    template: DetectorOffsets
+    optics_template: DetectorOffsets
     template_fp: DetectorOffsets
     template_ot: DetectorOffsets
+    data_template: DetectorOffsets
     transform_corr: DetectorOffsets
     static: bool
     autofreeze: bool
     pad: bool
     fake_gamma: bool
+    use_data: bool
     parent: OpticsTube
     data: ClassVar[StaticOrCached[DetectorOffsets]] = StaticOrCached("data")
     weights: ClassVar[StaticOrCached[Float[np.ndarray, "ndet"]]] = StaticOrCached(
@@ -2061,8 +2125,8 @@ class FocalPlaneCollection:
         if self.pad:
             return
         self.static = True
-        self._data_stat = self._data_dyn
         self._weights_stat = self._weights_dyn
+        self._data_stat = self._data_dyn
         self._transform_stat = self._transform_dyn
         self._transformed_stat = self._transformed_dyn
         self.static = static
@@ -2081,6 +2145,10 @@ class FocalPlaneCollection:
         self.__dict__.pop("_transform_stat", None)
         self.__dict__.pop("_transformed_stat", None)
         self.static = static
+
+    @property
+    def template(self) -> DetectorOffsets:
+        return self.data_template if self.use_data else self.optics_template
 
     @property
     def ndet(self) -> int:
@@ -2125,11 +2193,12 @@ class FocalPlaneCollection:
         fmsk = np.zeros(len(to_ret.xyz), dtype=bool)
         all_fake = True
         for meas in self.focal_planes:
-            fmsk += meas.wmsk
+            wmsk = meas.wmsk * meas.valid
+            fmsk += wmsk
             all_fake *= meas.fake_gamma
             ndim = 3 - int(meas.fake_gamma)
-            to_ret.xyz[meas.wmsk, :ndim] += (
-                meas.pm_data.xyz[meas.wmsk, :ndim] * meas.weights[meas.wmsk, None]
+            to_ret.xyz[wmsk, :ndim] += (
+                meas.pm_data.xyz[wmsk, :ndim] * meas.weights[wmsk, None]
             )
         to_ret.xyz[~fmsk] = np.nan
         to_ret.xyz[fmsk] /= self.weights[fmsk, None]
@@ -2142,8 +2211,15 @@ class FocalPlaneCollection:
 
     @property
     def _weights_dyn(self) -> Float[np.ndarray, "ndet"]:
-        weights_full = np.asarray([fp.weights for fp in self.focal_planes])
-        to_ret = np.nansum(weights_full, axis=0)
+        if len(self.focal_planes) > 0:
+            weights_full = np.atleast_2d(
+                np.asarray(
+                    [fp.weights * fp.wmsk * fp.valid for fp in self.focal_planes]
+                )
+            )
+            to_ret = np.nansum(weights_full, axis=0)
+        else:
+            to_ret = np.zeros(len(self.template.xyz))
         if self.autofreeze:
             self._weights_stat = to_ret
         return to_ret
@@ -2203,12 +2279,14 @@ class FocalPlaneCollection:
                 "autofreeze": self.autofreeze,
                 "pad": self.pad,
                 "fake_gamma": self.fake_gamma,
+                "use_data": self.use_data,
             },
         )
-        self.template.save(f, f"{path}/template", overwrite=overwrite)
+        self.optics_template.save(f, f"{path}/optics_template", overwrite=overwrite)
         self.template_fp.save(f, f"{path}/template_fp", overwrite=overwrite)
         self.template_ot.save(f, f"{path}/template_ot", overwrite=overwrite)
         self.transform_corr.save(f, f"{path}/transform_corr", overwrite=overwrite)
+        self.data_template.save(f, f"{path}/data_template", overwrite=overwrite)
         for fp in self.focal_planes:
             fp.save(
                 f,
@@ -2258,10 +2336,10 @@ class FocalPlaneCollection:
         FocalPlaneCollection
             The loaded focal plane collection.
         """
-        template = DetectorOffsets.load(
-            f,
-            f"{path}/template",
-        )
+        if f"{path}/optics_template" in f:
+            template = DetectorOffsets.load(f, f"{path}/optics_template")
+        else:
+            template = DetectorOffsets.load(f, f"{path}/template")
         template_fp = DetectorOffsets.load(
             f,
             f"{path}/template_fp",
@@ -2270,8 +2348,16 @@ class FocalPlaneCollection:
             f,
             f"{path}/template_ot",
         )
-        if  f"{path}/transform_corr" in f:
-            transform_corr = DetectorOffsets.load( f, f"{path}/transform_corr",)
+        if f"{path}/data_template" in f:
+            data_template = DetectorOffsets.load(f, f"{path}/data_template")
+        else:
+            data_template = DetectorOffsets.load(f, f"{path}/template")
+            data_template.xyz[:] = np.nan
+        if f"{path}/transform_corr" in f:
+            transform_corr = DetectorOffsets.load(
+                f,
+                f"{path}/transform_corr",
+            )
         else:
             transform_corr = deepcopy(template)
             transform_corr.xyz[:] = 0
@@ -2280,14 +2366,16 @@ class FocalPlaneCollection:
         collection = cls(
             name=cast(str, group.attrs["name"]),
             focal_planes=[],
-            template=template,
+            optics_template=template,
             template_fp=template_fp,
             template_ot=template_ot,
+            data_template=data_template,
             transform_corr=transform_corr,
             static=cast(bool, group.attrs["static"]),
             autofreeze=cast(bool, group.attrs["autofreeze"]),
             pad=cast(bool, group.attrs["pad"]),
             fake_gamma=cast(bool, group.attrs["fake_gamma"]),
+            use_data=cast(bool, group.attrs.get("use_data", False)),
             parent=parent,
         )
 
@@ -2298,8 +2386,6 @@ class FocalPlaneCollection:
             )
         if "weights" in group:
             collection._weights_stat = np.asarray(f[f"{path}/weights"])
-        # if "scatter" in group:
-        #     collection._scatter_stat = np.asarray(f[f"{path}/scatter"])
         if "transform" in group:
             collection._transform_stat = Transform.load(f, f"{path}/transform")
         if "transformed" in group:
@@ -2401,7 +2487,7 @@ class OpticsTube:
         ----------
         static : bool
             What to set `self.static` to after freezing.
-        cm : bool, default: True 
+        cm : bool, default: True
             If True then freeze the cm transform.
         norx : bool, default: norx
             If True then freeze the norx cm transform.
@@ -2704,18 +2790,6 @@ class Receiver:
             self._cm_transform_stat = to_ret
         return to_ret
 
-    def remove_rx_all(self):
-        """
-        Remove the current receiver common mode from all optics tubes.
-
-        This method calls `OpticsTube.remove_rx` for every optics tube in the
-        receiver using the current value of `cm_transform`. After execution,
-        each optics tube stores a receiver-corrected common-mode transform in
-        `cm_transform_norx`.
-        """
-        for ot in self.optics_tubes:
-            ot.remove_rx(self.cm_transform)
-
     def save(self, f, path, pointing_models: tuple[PointingModel, ...], overwrite=True):
         """
         Save the receiver and its optics tubes to an HDF5 file.
@@ -2954,6 +3028,20 @@ class PointingSystem:
                 ot.thaw(static)
             rx.thaw(static)
 
+    def set_use_data(self, use_data: bool):
+        """
+        Set `use_data` for all relevent childen.
+
+        Parameters
+        ----------
+        use_data : bool
+            The value to set `use_data` to for all relevent children.
+        """
+        for rx in self.receivers:
+            for ot in rx.optics_tubes:
+                for fp in ot.focal_planes:
+                    fp.use_data = use_data
+
     def warm_pm_data(self, executor: Executor):
         """
         Warm up the `FocalPlane.pm_data` cache in parallel.
@@ -3130,7 +3218,6 @@ class PointingSystem:
             Total objective value, consisting of the focal-plane chi-squared
             and the receiver common-mode regularization penalty.
         """
-        print(".", end="", flush=True)
         self.update_parameters(params)
         self.set_thaw(True, thaw_meas)
         self.warm_pm_data(executor)
@@ -3306,6 +3393,36 @@ class PointingSystem:
                 for fp in ot.focal_planes:
                     fp.pad = pad or (pad_empty and (len(fp.focal_planes) == 0))
 
+    def cut_outliers(self, outlier_sigma, hard_cutoff):
+        tot_cut = 0
+        for rx in self.receivers:
+            for ot in rx.optics_tubes:
+                for fp in ot.focal_planes:
+                    if fp.pad:
+                        continue
+                    all_errs = []
+                    wmsks = []
+                    for meas in fp.focal_planes:
+                        wmsk = meas.wmsk
+                        if meas.fake_gamma:
+                            err = np.linalg.norm(meas.fpc_resid[:, :2], axis=1)
+                        else:
+                            err = np.linalg.norm(meas.fpc_resid, axis=1)
+                        err[~wmsk] = np.nan
+                        all_errs.append(err)
+                        wmsks.append(wmsk)
+                    errs_full = np.hstack(all_errs)
+                    err_cutoff = min(
+                        np.nanmean(errs_full) + outlier_sigma * np.nanstd(errs_full),
+                        np.deg2rad(hard_cutoff / 3600),
+                    )
+                    for meas, err, wmsk in zip(fp.focal_planes, all_errs, wmsks):
+                        mrmsk = err > err_cutoff
+                        meas.wmsk[mrmsk] = False
+                        meas.wmsk = meas.wmsk.copy()  # reset cache
+                        tot_cut += np.sum(mrmsk[wmsk])
+        return tot_cut
+
     def load_pm_from_mdb(self, mdb: ManifestDb):
         """
         Load pointing model parameters from a ManifestDb into the current era.
@@ -3420,8 +3537,10 @@ class PointingSystem:
             ]
             ws_map = epoch.covers[0].data["ws_mapping"]
             ots = []
+            rx = Receiver(cfg.tel, epoch.name, ots, False, False)
             for ot, arrays in ws_map.items():
                 fps = []
+                ot = OpticsTube(ot, fps, list(arrays.keys()), False, False, rx)
                 for _, (_, ufm) in arrays.items():
                     fps += [
                         FocalPlaneCollection(
@@ -3430,14 +3549,20 @@ class PointingSystem:
                             DetectorOffsets.empty("xieta"),
                             DetectorOffsets.empty("fp"),
                             DetectorOffsets.empty("ot"),
+                            DetectorOffsets.empty("xieta"),
+                            DetectorOffsets.empty("xieta"),
                             False,
                             False,
                             True,
                             cfg.fake_gamma,
+                            False,
+                            ot,
                         )
                     ]
-                ots += [OpticsTube(ot, fps, list(arrays.keys()), False, False)]
-            rxs += [Receiver(cfg.tel, epoch.name, ots, False, False)]
+                ot.focal_planes = fps
+                ots += [ot]
+            rx.optics_tubes = ots
+            rxs += [rx]
 
         def _group_epochs(dat, groups, desc, check_fields):
             if len(groups) == 0:

@@ -28,9 +28,9 @@ import sotodlib.coords.fp_plots as fpp
 import sotodlib.utils.jdb_utils as ju
 import sqlalchemy as sqy
 import yaml
+from scipy.interpolate import RBFInterpolator
 from scipy.optimize import least_squares, minimize
 from scipy.sparse import csr_array
-from scipy.interpolate import SmoothBivariateSpline
 from sotodlib.coords import optics
 from sotodlib.core import Context, metadata
 from sotodlib.io.metadata import read_dataset
@@ -40,6 +40,8 @@ from sotodlib.utils import epochs
 from sotodlib.utils.config import load_config_namespace
 
 logger = init_logger(__name__, "solve_static_pointing: ")
+fpc.logger = logger
+
 default_config = {
     "tel": "LAT",
     "fake_gamma": True,
@@ -65,7 +67,9 @@ default_config = {
     "pad_empty": True,
     "parameters": {},
     "n_rounds": 3,
-    "outlier_sigma": 20,
+    "blind_rounds": 100,
+    "blind_tol": 1e-10,
+    "outlier_sigma": 5,
     "mcmc_steps": 0,
     "nwalkers": 32,
     "save_every": 10,
@@ -77,14 +81,17 @@ default_config = {
     "least_squares": True,
     "cm_fac": 1e-4,
     "proposal_factor": 1e-2,
-    "pars_from_old": False,
+    "pars_from_old": True,
     "nuisance_from_old": False,
     "nuisance_transform_from_old": False,
     "pool_type": "thread",
     "pool_size": 1,
     "zero_nuisance": False,
     "spline_correction": True,
-    "spline_s": 5e-3,
+    "spline_s": 120,
+    "hard_cutoff": 600,
+    "use_data": True,
+    "final_transforms": True,
 }
 
 
@@ -721,6 +728,13 @@ def _compute_templates_and_copy_old(system, cfg, old_system, old_cfg, ctx, plot_
                             name,
                         ),
                     )
+                t_data = deepcopy(fp.template)
+                t_data.xyz[:] = np.nan
+                fp.transform_data = t_data
+                t_corr = deepcopy(fp.template)
+                t_corr.xyz[:] = 0
+                t_corr.center = np.zeros(3)
+                fp.transform_corr = t_corr
         logger.info("Plotting %s", f"{rx.name}_{rx.epoch}")
         fpp.plot_receiver_templates(rx, ot_locs, plot_dir)
 
@@ -778,8 +792,6 @@ def _get_obslist(ctx, cfg, system):
     if "obs:obs_id" not in cols:
         raise ValueError("Pointing metadata not indexed on obsdb!")
     obsids = np.unique(np.array([entry["obs:obs_id"] for entry in point_db.inspect()]))
-    # obsids = ["obs_1782128967_lati1_111"]
-    # obsids = ["obs_1777500417_lati6_111"]
 
     # Validate against black and whitelist
     if len(cfg.obs_whitelist) > 0:
@@ -992,15 +1004,30 @@ def _plot_fit(system, plot_dir, i, cfg):
         pdir = os.path.join(plot_dir, rx.epoch, f"fit_{i}")
         os.makedirs(pdir, exist_ok=True)
         fpp.plot_receiver(rx, pdir)
-        fpp.plot_receiver_displacements(rx, [(None, None)], pdir)
+        times = []
+        for ot in rx.optics_tubes:
+            for fp in ot.focal_planes:
+                if fp.pad or fp.template.center is None:
+                    continue
+                for meas in fp.focal_planes:
+                    if np.sum(meas.wmsk) == 0:
+                        continue
+                    times += [float(meas.meas_id.split("_")[1])]
+        times = np.array(times)
+        fpp.plot_receiver_displacements(rx, [(None, None), ("ctime", times)], pdir)
         fpp.plot_receiver_nuisance_displacements(
-            rx, system.nuisance_params, cfg.nuisance_plot, [(None, None)], pdir
+            rx,
+            system.nuisance_params,
+            cfg.nuisance_plot,
+            [(None, None), ("ctime", times)],
+            pdir,
         )
         fpp.plot_receiver_nuisance_transform_displacements(
-            rx, system.nuisance_params, [(None, None)], pdir
+            rx, system.nuisance_params, [(None, None), ("ctime", times)], pdir
         )
         fpp.plot_receiver_resid_vs_enc(rx, pdir)
         fpp.plot_receiver_residuals(rx, pdir)
+        fpp.plot_receiver_residuals(rx, pdir, data=True)
         for ot in rx.optics_tubes:
             if ot.allpad:
                 continue
@@ -1157,9 +1184,11 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
     for rx in system.receivers:
         for ot in rx.optics_tubes:
             for fp in ot.focal_planes:
-                fp.transform_corr.xyz[:] = 0 
+                fp.transform_corr.xyz[:] = 0
+                fp.transform_corr.center = np.zeros(3)
 
     # Setup fit params
+    logger.info("Setting up fit params")
     params, bounds, scales = fpc.setup_fit_params(system, cfg, old_system)
     logger.info(params[: len(system.parameters)])
     npar = len(system.parameters)
@@ -1167,6 +1196,7 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
     nresid_full = len(
         system.objective_resid(system.parameters_full, nresid, cfg.cm_fac, executor)
     )
+    logger.info("Setting up jacobian sparsity")
     jac_sparsity = None
     if len(cfg.nuisance_params) > 0 and cfg.least_squares and cfg.n_rounds > 0:
         jac_sparsity = np.zeros((len(system.parameters_full), nresid_full), dtype=int)
@@ -1183,9 +1213,47 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
         jac_sparsity[npar:, nresid:] = 1
         jac_sparsity = csr_array(jac_sparsity.T, dtype=bool)
 
+    logger.info("Evaluating initial state")
     system.set_thaw(True)
     system.set_freeze(True)
-    logger.info("Initial chisq is %.5f", system.chisq)
+    chisq = system.chisq
+    logger.info("Initial chisq is %.5f", chisq)
+
+    logger.info("Solving for blind template")
+    orig_tforms = deepcopy(system.nuisance_params.transform_list)
+    system.set_use_data(False)
+    for i in range(cfg.blind_rounds):
+        old_chisq = chisq
+        system.nuisance_params.compute_transforms(system, i == 0)
+        system.set_thaw(True)
+        # system.set_freeze(True)
+        tot_cut = system.cut_outliers(cfg.outlier_sigma, cfg.hard_cutoff)
+        chisq = system.chisq
+        logger.info(
+            "Done with blind round %d with chisq %5f and %d cut", i, chisq, tot_cut
+        )
+        if old_chisq - chisq < cfg.blind_tol and tot_cut == 0:
+            logger.info("Blind fit converged with delta chisq %f", old_chisq - chisq)
+            break
+    _plot_fit(system, plot_dir, "blind", cfg)
+    for rx in system.receivers:
+        for ot in rx.optics_tubes:
+            for fp in ot.focal_planes:
+                fp.data_template = deepcopy(fp.data)
+                fp.data_template.center = deepcopy(fp.transformed.center)
+                g_msk = np.isnan(fp.data.xyz[:, 2]) * fp.wmsk
+                fp.data_template.xyz[g_msk, 2] = (
+                    fp.template.xyz[g_msk, 2] + fp.transform.rot
+                )
+    system.nuisance_params.transform_list = orig_tforms
+    with h5py.File(outfile, "a") as f:
+        system.save(f, "/", True)
+    fpc.make_manifestdb(
+        system, "data_template", os.path.join(data_dir, "blind.sqlite"), outfile
+    )
+    system.set_use_data(cfg.use_data)
+    system.set_thaw(True)
+    system.set_freeze(True)
     _plot_fit(system, plot_dir, 0, cfg)
 
     # Fit for pointing model and focal planes
@@ -1258,7 +1326,7 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
                     nresid,
                     cfg.least_squares,
                     jac_sparsity,
-                    cfg.cm_fac,
+                    0,
                     executor,
                     thaw_meas=rev_mapping[i],
                     xtol=1e-6,
@@ -1267,70 +1335,114 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
                 system.update_parameters(params_fit.copy())
                 _report_fit(res, cfg, system, npar, x0, False, True)
                 x0 = params_fit.copy()
+            npar_orig = system.parameters_full.copy()
             system.nuisance_params.mean_zero(system)
+            diff = npar_orig - system.parameters_full
+            bounds = [(b0 - d, b1 - d) for (b0, b1), d in zip(bounds, diff)]
             system.set_thaw(True)
             system.set_freeze(True)
-            _plot_fit(system, plot_dir, f"{i + 1}_np", cfg)
+            _plot_fit(system, plot_dir, f"{i+1}_np", cfg)
 
         # Now do the fp nuisance transforms
-        if i + 1 >= cfg.activate_nuisance_transforms:
-            system.set_thaw(True)
-            logger.info("Fitting nuisance transforms for round %d", i + 1)
-            system.nuisance_params.compute_transforms(system)
-            system.set_thaw(True)
-            system.set_freeze(True)
-            _plot_fit(system, plot_dir, f"{i + 1}_fp", cfg)
-
         if cfg.zero_nuisance:
             system.nuisance_params.transform_list = transform_list
+        orig_tforms = system.nuisance_params.transform_list
+        if i + 1 >= cfg.activate_nuisance_transforms or (
+            i == cfg.n_rounds and cfg.final_transforms
+        ):
+            system.set_thaw(True)
+            logger.info("Fitting nuisance transforms for round %d", i + 1)
+            system.nuisance_params.compute_transforms(system, i == 0)
+            system.set_thaw(True)
+            system.set_freeze(True)
+            _plot_fit(system, plot_dir, f"{i+1}_fp", cfg)
 
         # Cut outliers
-        tot_cut = 0
+        tot_cut = system.cut_outliers(cfg.outlier_sigma, cfg.hard_cutoff)
+
+        # Save state
+        logger.info("Saving round %d", i + 1)
+        with h5py.File(outfile + f".{i+1}", "a") as f:
+            system.save(f, "/", True)
+        if i == 0:
+            system.nuisance_params.transform_list = orig_tforms
+            system.set_thaw(True)
+
+        if tot_cut == 0 and i >= cfg.activate_nuisance and i > 0:
+            logger.info("None cut! Stopping optimization.")
+            break
+    logger.info("Done fitting!")
+    system.set_use_data(False)
+    system.set_thaw(True)
+    system.set_freeze(True)
+
+    # Spline correction
+    if cfg.spline_correction:
+        logger.info("Fitting for spline correction")
+        spline_s = cfg.spline_s * np.pi / (180.0 * 3600.0)
         for rx in system.receivers:
             for ot in rx.optics_tubes:
                 for fp in ot.focal_planes:
                     if fp.pad:
                         continue
-                    all_errs = []
-                    wmsks = []
-                    for meas in fp.focal_planes:
-                        wmsk = np.isfinite(meas.weights) * (meas.weights > 0)
-                        if meas.fake_gamma:
-                            err = np.linalg.norm(meas.fpc_resid[:, :2], axis=1)
-                        else:
-                            err = np.linalg.norm(meas.fpc_resid, axis=1)
-                        err[~wmsk] = np.nan
-                        all_errs.append(err)
-                        wmsks.append(wmsk)
-                    errs_full = np.hstack(all_errs)
-                    err_cutoff = np.nanmean(errs_full) + cfg.outlier_sigma * np.nanstd(
-                        errs_full
-                    )
-                    for meas, err, wmsk in zip(fp.focal_planes, all_errs, wmsks):
-                        mrmsk = err > err_cutoff
-                        meas.wmsk[mrmsk] = False
-                        meas.wmsk = meas.wmsk.copy()  # reset cache
-                        tot_cut += np.sum(mrmsk[wmsk])
-
-        if tot_cut == 0 and i >= cfg.activate_nuisance:
-            logger.info("None cut! Stopping optimization.")
-            break
-    logger.info("Done fitting!")
-
-    # Spline correction
-    if cfg.spline_correction:
-        for rx in system.receivers:
-            for ot in rx.optics_tubes:
-                for fp in ot.focal_planes:
+                    if fp.template.center is None:
+                        raise ValueError(f"Template center is None for {fp.name}")
                     wmsk = fp.wmsk
-                    interp_dxi = SmoothBivariateSpline(fp.template.xi[wmsk], fp.template.eta[wmsk], fp.resid[wmsk, 0], w=fp.weights[wmsk], kx=3, ky=3, s=cfg.spline_s)
-                    fp.transform_corr.xyz[:, 0] -= interp_dxi.ev(fp.template.xi, fp.template.eta)
-                    interp_deta = SmoothBivariateSpline(fp.template.xi[wmsk], fp.template.eta[wmsk], fp.resid[wmsk, 1], w=fp.weights[wmsk], kx=3, ky=3, s=cfg.spline_s)
-                    fp.transform_corr.xyz[:, 1] -= interp_deta.ev(fp.template.xi, fp.template.eta)
+                    if np.sum(wmsk) < 10:
+                        continue
+                    xy_eval = np.column_stack((fp.template.xi, fp.template.eta))
+                    xy = np.column_stack((fp.template.xi[wmsk], fp.template.eta[wmsk]))
+                    resid = fp.resid[wmsk, :2]
+                    weights = fp.weights[wmsk]
+                    unique_xy, inverse = np.unique(xy, axis=0, return_inverse=True)
+                    weight_sum = np.bincount(inverse, weights=weights)
+                    avg_resid = np.column_stack(
+                        [
+                            np.bincount(inverse, weights=resid[:, i] * weights)
+                            / weight_sum
+                            for i in range(resid.shape[1])
+                        ]
+                    )
+                    for i in range(2):
+                        interp = RBFInterpolator(
+                            unique_xy,
+                            avg_resid[:, i],
+                            kernel="thin_plate_spline",
+                            smoothing=spline_s**4,
+                            degree=1,
+                        )
+                        fp.transform_corr.xyz[:, i] += interp(xy_eval)
+                        if fp.transform_corr.center is None:
+                            fp.transform_corr.center = np.zeros(3)
+                        fp.transform_corr.center[:2] += interp(
+                            fp.template.center[:2][None, ...]
+                        )
+        logger.info("Refining spline with static fit")
+        x0 = system.parameters_full.copy()
+        x0 = x0[:npar]
+        scales_use = scales[:npar]
+        bounds_use = bounds[:npar]
+        res, params_fit = _fit_round(
+            system,
+            x0,
+            bounds_use,
+            scales_use,
+            nresid,
+            cfg.least_squares,
+            None,
+            cfg.cm_fac,
+            executor,
+        )
+        system.update_parameters(params_fit)
+        _report_fit(res, cfg, system, npar, x0, True, False)
         system.set_thaw(True)
         system.set_freeze(True)
+        logger.info("Refining spline with nuisance transforms")
+        system.set_thaw(True)
+        system.nuisance_params.compute_transforms(system)
+        system.set_freeze(True)
         _plot_fit(system, plot_dir, f"spline", cfg)
-
+        logger.info("Done with spline")
 
     # Save
     logger.info("Saving final fit")
@@ -1340,6 +1452,7 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
     fpc.make_manifestdb(
         system, "transformed", os.path.join(data_dir, "focal_plane.sqlite"), outfile
     )
+    fpc.make_pm_manifestdb(system, "pointing_model.sqlite", outfile)
 
     # Run MCMC if we want
     if cfg.mcmc_steps > 0:
