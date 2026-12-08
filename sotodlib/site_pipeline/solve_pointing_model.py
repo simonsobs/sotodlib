@@ -781,7 +781,7 @@ def main(config_path: str):
                                        save_dir=save_dir,
                                        t0=t0,
                                        tf=tf,
-                                       iteration_tag=f"_{epoch["name"]}",
+                                       iteration_tag=f"_{epoch['name']}",
                                        save_figure=True,
                                        plotlims=plotlims)
             plotter.plot_full_residuals_across_focalplane()
@@ -1133,7 +1133,7 @@ def main(config_path: str):
                                            save_dir=save_dir,
                                            t0=t0,
                                            tf=tf,
-                                           iteration_tag=f"_{epoch["name"]}",
+                                           iteration_tag=f"_{epoch['name']}",
                                            save_figure=True,
                                            plotlims=plotlims)
                 plotter.plot_total_residuals()
@@ -1178,7 +1178,7 @@ def main(config_path: str):
                 if "ot_float_aman" in epoch["solver_aman"]._assignments:
                     test_params = test_params.merge(epoch["solver_aman"].ot_float_aman)
             full_aman = analyze_PM_with_all_dets(config, t0, tf, test_params)
-            logger.info(f"for this epoch: {epoch["name"]}")
+            logger.info(f"for this epoch: {epoch['name']}")
             logger.info(f"full rms: {full_aman.rms:.3f} (arcmin) ")
             logger.info(f"obs_rms: {full_aman.per_obs_stats.rms:.3f} (arcmin) ")
             logger.info(f"ufm_rms: {full_aman.per_ufm_stats.rms:.3f} (arcmin) ")
@@ -1187,7 +1187,7 @@ def main(config_path: str):
                                        save_dir=save_dir,
                                        t0 = t0,
                                        tf = tf,
-                                       iteration_tag=f"_{epoch["name"]}",
+                                       iteration_tag=f"_{epoch['name']}",
                                        save_figure=True,
                                        plotlims=plotlims,
                                       )
