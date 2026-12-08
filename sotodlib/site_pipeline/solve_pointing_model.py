@@ -21,7 +21,7 @@ from sotodlib.coords.helpers import _valid_arg
 from sotodlib.site_pipeline import utils as sp_util
 from sotodlib import core
 from sotodlib.coords import pointing_model as pm
-from sotodlib.coords import fp_containers as fpc
+from sotodlib.coords import fpc_old as fpc
 
 fpc.logger.setLevel(logging.ERROR)
 DEG = np.pi / 180.0
