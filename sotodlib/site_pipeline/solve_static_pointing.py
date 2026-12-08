@@ -719,7 +719,7 @@ def _compute_templates_and_copy_old(system, cfg, old_system, old_cfg, ctx, plot_
                 ):
                     setattr(
                         fp,
-                        f"template_{name}" if name != "xieta" else "template",
+                        f"template_{name}" if name != "xieta" else "optics_template",
                         fpc.DetectorOffsets(
                             np.column_stack(values),
                             det_ids,
@@ -1452,7 +1452,7 @@ def run(config_path: str, overwrite: bool, backup: bool, timestamp: str):
     fpc.make_manifestdb(
         system, "transformed", os.path.join(data_dir, "focal_plane.sqlite"), outfile
     )
-    fpc.make_pm_manifestdb(system, "pointing_model.sqlite", outfile)
+    fpc.make_pm_manifestdb(system, os.path.join(data_dir, "pointing_model.sqlite"), outfile)
 
     # Run MCMC if we want
     if cfg.mcmc_steps > 0:
