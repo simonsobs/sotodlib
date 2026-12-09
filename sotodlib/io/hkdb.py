@@ -161,6 +161,10 @@ class HkFrame(Base):
         Ending ctime of the frame
     """
     __tablename__ = 'hk_frames'
+    __table_args__ = (db.UniqueConstraint(
+        'file_id',
+        'byte_offset',
+    ),)
     id = db.Column(db.Integer, primary_key=True)
     file_id = db.Column(db.Integer, db.ForeignKey('hk_files.id'),
                         index=True)  # index required on postgres, or
@@ -495,29 +499,32 @@ def deduplicate_frame_info(hkcfg: HkConfig, pattern: str, dry_run: bool=False):
     dry_run=True, the record counts are returned, but the changes to
     DB are not applied.
 
+    Duplicate entries should not occur, given uniqueness constraints,
+    but older dbs might persist without those constraints.
+
     """
     hkdb = HkDb(hkcfg)
-    session = Session()
-    files = session.query(HkFile) \
-                   .filter(HkFile.path.like(pattern)) \
-                   .order_by(HkFile.path)
-    counts = {}
-    for f in files:
-        counts[f.path] = 0
-        frames = session.query(HkFrame) \
-                        .filter(HkFrame.file_id == f.id) \
-                        .order_by(HkFrame.byte_offset)
-        last_bo = -1
-        for fr in frames:
-            if fr.byte_offset == last_bo:
-                counts[f.path] += 1
-                if not dry_run:
-                    session.delete(fr)
-            else:
-                last_bo = fr.byte_offset
+    with hkdb.Session.begin() as session:
+        files = session.query(HkFile) \
+                       .filter(HkFile.path.like(pattern)) \
+                       .order_by(HkFile.path)
+        counts = {}
+        for f in files:
+            counts[f.path] = 0
+            frames = session.query(HkFrame) \
+                            .filter(HkFrame.file_id == f.id) \
+                            .order_by(HkFrame.byte_offset)
+            last_bo = -1
+            for fr in frames:
+                if fr.byte_offset == last_bo:
+                    counts[f.path] += 1
+                    if not dry_run:
+                        session.delete(fr)
+                else:
+                    last_bo = fr.byte_offset
 
-    if not dry_run:
-        session.commit()
+        if not dry_run:
+            session.commit()
     return counts
 
 
@@ -723,8 +730,8 @@ def load_hk(load_spec: Union[LoadSpec, dict], show_pb=False,
     for path in sorted(list(file_spec.keys())):
         offsets = file_spec[path]
         reader = spt3g_core.G3Reader(path)
-        for offset in np.unique(offsets):
-            reader.seek(int(offset))
+        for offset in sorted(offsets):
+            reader.seek(offset)
             frame = reader.Process(None)[0]
             addr = frame['address']
             _, agent, _, feed = addr.split('.')
