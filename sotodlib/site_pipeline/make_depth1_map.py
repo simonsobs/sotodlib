@@ -154,6 +154,7 @@ def make_depth1_map(
     unit="K",
     min_dets=50,
     cut_type='full',
+    binned=False,
 ):
     pre = "" if tag is None else tag + " "
     if comm.rank == 0:
@@ -242,10 +243,24 @@ def make_depth1_map(
         time_rhs = tilemap.redistribute(time_rhs, comm)
     else:
         time_rhs = utils.allreduce(time_rhs, comm)
-    if signal_map.tiled:
-        bin_ = tilemap.map_mul(signal_map.idiv, signal_map.rhs)
-    else:
-        bin_ = enmap.map_mul(signal_map.idiv, signal_map.rhs)
+
+    # Copy div as soon as possible to release it.
+    ivar = signal_map.div[0, 0]
+    signal_map.div = None
+    # Hits are not written so release them.
+    signal_map.hits = None
+
+    # As soon as tmap is created release time_rhs.
+    with utils.nowarn():
+        tmap = utils.remove_nan(time_rhs / ivar)
+    del time_rhs
+
+    bin_ = None
+    if binned:
+        if signal_map.tiled:
+            bin_ = tilemap.map_mul(signal_map.idiv, signal_map.rhs)
+        else:
+            bin_ = enmap.map_mul(signal_map.idiv, signal_map.rhs)
     if comm.rank == 0:
         L.info(f"{pre} Solving")
     t1 = time.time()
@@ -257,9 +272,12 @@ def make_depth1_map(
             )
         t1 = time.time()
     map_ = step.x[1]
-    ivar = signal_map.div[0, 0]
-    with utils.nowarn():
-        tmap = utils.remove_nan(time_rhs / ivar)
+    # idiv (ncomp**2 planes) is only needed by the preconditioner during CG.
+    # Drop it before the write (which makes astype copies) so it isn't
+    # carried into the next map.
+    signal_map.idiv = None
+
+    del step, mapmaker, signal_cut, signals
     return bunch.Bunch(
         map=map_, ivar=ivar, tmap=tmap, signal=signal_map, t0=t0, bin=bin_
     )
@@ -469,6 +487,7 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
                 unit=args["unit"],
                 min_dets=args["min_dets"],
                 cut_type=args["cut_type"],
+                binned=args["bin"]
             )
 
             # Write them
@@ -499,7 +518,7 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
         finally:
             mapdata = None
             comm_good.Free()
-            gc.collect()
+            d1u.release_memory()
     return True
 
 

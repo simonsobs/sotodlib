@@ -1,4 +1,6 @@
 import os
+import gc
+import ctypes
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
@@ -439,3 +441,12 @@ def write_depth1_map(
 def write_depth1_info(oname: str, info: Dict[Any, Any]):
     putils.mkdir(os.path.dirname(oname))
     bunch.write(oname, info)
+
+
+def release_memory() -> None:
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
