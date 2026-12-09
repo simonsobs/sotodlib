@@ -21,16 +21,19 @@ import argparse
 from so3g.proj import RangesMatrix
 from sotodlib import core
 from sotodlib.io.metadata import write_dataset, ResultSet
+from sotodlib.io import load_book as lb
 from sotodlib.io.load_book import get_cal_obsids
 from sotodlib.utils.procs_pool import get_exec_env
 from sotodlib.hwp import get_hwpss, subtract_hwpss
 from sotodlib.site_pipeline.utils.pipeline import main_launcher
+from sotodlib.site_pipeline.utils.logging import init_logger
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed, Future
 import sodetlib.tes_param_correction as tpc
 from sodetlib.operations.iv import IVAnalysis
 from sodetlib.operations.bias_steps import BiasStepAnalysis
 
+logger = init_logger('update_det_cal', 'update-det-cal: ')
 
 # stolen  from pysmurf, max bias volt / num_bits
 DEFAULT_RTM_BIT_TO_VOLT = 10 / 2**19
@@ -42,26 +45,6 @@ BGS = {'lb': [0, 1, 4, 5, 8, 9], 'hb': [2, 3, 6, 7, 10, 11]}
 BAND_STR = {'mf': {'lb': 'f090', 'hb': 'f150'},
             'uhf': {'lb': 'f220', 'hb': 'f280'},
             'lf': {'lb': 'f030', 'hb': 'f040'}}
-
-from sotodlib.site_pipeline.utils.logging import init_logger as sp_init_logger
-
-logger = logging.getLogger("det_cal")
-if not logger.hasHandlers():
-    sp_init_logger("det_cal")
-
-
-def get_data_root(ctx: core.Context, obs_id:str) -> str:
-    "Get root data directory based on context file"
-    c = ctx.obsfiledb.conn.execute("select name from files limit 1")
-    res = [r[0] for r in c][0]
-    # split out <data_root>/obs/<timecode>/<obsid>/fname
-    for _ in range(5):
-        res = os.path.dirname(res)
-    # add telescope str to path
-    tel_str = obs_id.split(('_'))[2]
-    res = os.path.join(res, tel_str)
-    return res
-
 
 @dataclass
 class DetCalCfg:
@@ -398,16 +381,7 @@ def get_obs_info(cfg: DetCalCfg, obs_id: str) -> ObsInfoResult:
         bsa_files = {}
         for dset, oid in iv_obsids.items():
             if oid is not None:
-                timecode = oid.split("_")[1][:5]
-                zsmurf_dir = os.path.join(
-                    get_data_root(ctx, obs_id), "oper", timecode, oid, f"Z_smurf"
-                )
-                for f in os.listdir(zsmurf_dir):
-                    if "iv" in f:
-                        iva_files[dset] = os.path.join(zsmurf_dir, f)
-                        break
-                else:
-                    raise ValueError(f"IV data not found for in cal obs {oid}")
+                iva_files[dset] = lb.load_smurf_npy_data(ctx, oid, "iv_analysis", path_only=True)
             else:
                 logger.debug("missing IV data for %s", dset)
 
@@ -418,17 +392,7 @@ def get_obs_info(cfg: DetCalCfg, obs_id: str) -> ObsInfoResult:
         bias_step_obsids = get_cal_obsids(ctx, obs_id, "bias_steps")
         for dset, oid in bias_step_obsids.items():
             if oid is not None:
-                timecode = oid.split("_")[1][:5]
-                zsmurf_dir = os.path.join(
-                    get_data_root(ctx, obs_id), "oper", timecode, oid, f"Z_smurf"
-                )
-                for f in os.listdir(zsmurf_dir):
-                    if "bias_step" in f:
-                        bs_file = os.path.join(zsmurf_dir, f)
-                        bsa_files[dset] = bs_file
-                        break
-                else:
-                    raise ValueError(f"Bias step data not found for in cal obs {oid}")
+                bsa_files[dset] = lb.load_smurf_npy_data(ctx, oid, "bias_step_analysis", path_only=True)
             else:
                 logger.debug("missing bias step data for %s", dset)
 
@@ -537,7 +501,7 @@ def load_and_reanalyze_bs(bsa, ctx, obs_id):
     bsa.am = am
     zero_bias_count = sum([sum(bias == 0) for bias in am.biases])
     if zero_bias_count > 0:
-        logger.warn(f'Patching {zero_bias_count} zero bias values in {obs_id}')
+        logger.warning(f'Patching {zero_bias_count} zero bias values in {obs_id}')
         fill_zeros_biases(am)
     bsa._find_bias_edges()
     flags = biases_flags(bsa)
@@ -710,7 +674,7 @@ def get_cal_resset(cfg: DetCalCfg, obs_info: ObsInfo,
             if cfg.apply_cal_correction:
                 correction = find_correction_results(band, chan, detset)
                 if correction is None:
-                    logger.warn(
+                    logger.warning(
                         "Unable to find correction result for %s %s %s (%s)",
                         band,
                         chan,
