@@ -440,6 +440,40 @@ def get_files_info(hkcfg: HkConfig, index_status=None, limit=None):
     return rows
 
 
+def deduplicate_frame_info(hkcfg: HkConfig, pattern: str, dry_run: bool=False):
+    """Read the frame info for file(s) whose path matches the
+    sql-compatible pattern.  Duplicate frame records (as determined by
+    byte_offset) will be removed.  A dict mapping matched path to the
+    number of removed records is returned.  If you specify
+    dry_run=True, the record counts are returned, but the changes to
+    DB are not applied.
+
+    """
+    hkdb = HkDb(hkcfg)
+    session = Session()
+    files = session.query(HkFile) \
+                   .filter(HkFile.path.like(pattern)) \
+                   .order_by(HkFile.path)
+    counts = {}
+    for f in files:
+        counts[f.path] = 0
+        frames = session.query(HkFrame) \
+                        .filter(HkFrame.file_id == f.id) \
+                        .order_by(HkFrame.byte_offset)
+        last_bo = -1
+        for fr in frames:
+            if fr.byte_offset == last_bo:
+                counts[f.path] += 1
+                if not dry_run:
+                    session.delete(fr)
+            else:
+                last_bo = fr.byte_offset
+
+    if not dry_run:
+        session.commit()
+    return counts
+
+
 #####################
 # HK Loading stuff
 #####################
@@ -642,8 +676,9 @@ def load_hk(load_spec: Union[LoadSpec, dict], show_pb=False,
     for path in sorted(list(file_spec.keys())):
         offsets = file_spec[path]
         reader = so3g.G3IndexedReader(path)
-        for offset in sorted(offsets):
-            reader.Seek(offset)
+        print(path, offsets)
+        for offset in np.unique(offsets):
+            reader.Seek(int(offset))
             frame = reader.Process(None)[0]
             addr = frame['address']
             _, agent, _, feed = addr.split('.')
