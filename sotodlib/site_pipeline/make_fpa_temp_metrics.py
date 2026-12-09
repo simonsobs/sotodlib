@@ -34,7 +34,7 @@ from sotodlib.site_pipeline.utils.logging import init_logger
 from sotodlib.site_pipeline.utils.pipeline import main_launcher
 
 logger = init_logger("make_fpa_temp_metrics", "make_fpa_temp_metrics: ")
-date = dtime.datetime.now()
+date = dtime.date.today()
 DEG = np.pi / 180
 
 # Per-platform context config key and FPA temperature setpoint (mK).
@@ -43,6 +43,10 @@ PLATFORM_SETTINGS = {
     "satp2": {"setpoint": 100},
     "satp3": {"setpoint": 62},
 }
+
+# Nominal minimum and maximum platform azimuth values for comparison
+nominal_minazs = [48.6, 110, 207, 268]
+nominal_maxazs = [91, 153, 250, 313]
 
 # Cerro Toco horizon profile: elevation (deg) every 6 deg in azimuth.
 TOCO_AZ = np.arange(0, 360, 6)
@@ -602,8 +606,8 @@ def get_fpa_metrics(df, setpoint=75):
 
 def metric_analyzer(
     metric_dict,
+    threshold_values,
     save_path=None,
-    platform="satp1",
     show_plot=False,
 ):
     """Flag observations whose FPA metrics exceed platform-specific thresholds.
@@ -621,12 +625,11 @@ def metric_analyzer(
     Args:
         metric_dict (dict): Per-observation metrics, as returned by
             :func:`get_fpa_metrics`.
+        threshold_values(dict): Platform specific threshold values to compare
+            calculated metrics against. Values set in config file.
         save_path (str, optional): Directory in which to save diagnostic
             Gaussian-fit plots for flagged observations. If None, plots are
             generated but not written to disk. Defaults to None.
-        platform (str, optional): Telescope platform, used to select
-            threshold values ("satp1", "satp2", or "satp3"). Defaults to
-            "satp1".
 
     Returns:
         dict: Flag counts per azimuth bin (length-4 arrays), with keys:
@@ -635,35 +638,19 @@ def metric_analyzer(
             - 'l_p2p_cnt': Left-turnaround peak-to-peak exceedances.
             - 'gof_cnt': Gaussian goodness-of-fit (R^2) exceedances.
     """
-    minazs = [48.6, 110, 207, 268]
-    maxazs = [91, 153, 250, 313]
 
     n_std = np.zeros(4, dtype=np.int_)
     n_r_p2p = np.zeros(4, dtype=np.int_)
     n_l_p2p = np.zeros(4, dtype=np.int_)
     n_gauss = np.zeros(4, dtype=np.int_)
 
-    # set thresholds based on platform
-    if platform == "satp1":
-        std_threshold = [0.1, 0.13, 0.1, 0.12]
-        r_p2p_threshold = [0.15, 0.12, 0.17, 0.15]
-        l_p2p_threshold = [0.15, 0.3, 0.15, 0.12]
-        r_sq_threshold = [0.9, 0.9, 0.9, 0.9]
-    elif platform == "satp2":
-        std_threshold = [2.2e-1, 2.1e-1, 2.2e-1, 2.2e-1]
-        r_p2p_threshold = [0.3, 0.35, 0.4, 0.4]
-        l_p2p_threshold = [0.26, 0.35, 0.4, 0.35]
-        r_sq_threshold = [0.8, 0.8, 0.8, 0.8]
-    elif platform == "satp3":
-        std_threshold = [3.5e-2, 4.5e-2, 4e-2, 4.5e-2]
-        r_p2p_threshold = [0.06, 0.08, 0.06, 0.08]
-        l_p2p_threshold = [0.1, 0.1, 0.13, 0.15]
-        r_sq_threshold = [0.9, 0.9, 0.9, 0.9]
-    else:
-        raise ValueError(f"Unknown platform: {platform}")
+    std_threshold = threshold_values["std_threshold"]
+    r_p2p_threshold = threshold_values["r_p2p_threshold"]
+    l_p2p_threshold = threshold_values["l_p2p_threshold"]
+    r_sq_threshold = threshold_values["r_sq_threshold"]
 
     for j in range(4):
-        minaz, maxaz = minazs[j], maxazs[j]
+        minaz, maxaz = nominal_minazs[j], nominal_maxazs[j]
         for obs in metric_dict:
             std = metric_dict[obs]["std"]
             l_p2p = metric_dict[obs]["p2p"]["left_p2p"]
@@ -818,9 +805,6 @@ def az_circle_plotter(
     # LAT position and top-of-LAT elevation as seen from the SATs (deg).
     lat_az = 169
     lat_el = 5
-
-    nominal_minazs = [48.6, 110, 207, 268]
-    nominal_maxazs = [91, 153, 250, 313]
 
     minazs = []
     maxazs = []
@@ -1071,6 +1055,37 @@ def az_circle_plotter(
         )
 
 
+def parse_time(value):
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    try:
+        t = dtime.datetime.fromisoformat(value)
+
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=dtime.timezone.utc)
+
+        return t
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"Invalid time '{value}'.")
+
+
+def to_datetime(value):
+    """Convert a CLI/config time (datetime, date, ISO string, or unix
+    timestamp) to a timezone-aware datetime."""
+    if isinstance(value, dtime.datetime):
+        return value
+    if isinstance(value, dtime.date):  # yaml parses bare 2025-01-31 as a date
+        return dtime.datetime(
+            value.year, value.month, value.day, tzinfo=dtime.timezone.utc
+        )
+    value = parse_time(str(value))
+    if isinstance(value, float):
+        return dtime.datetime.fromtimestamp(value, tz=dtime.timezone.utc)
+    return value
+
+
 def get_parser(parser=None):
     """Build the argument parser for the FPA metrics pipeline.
 
@@ -1086,22 +1101,32 @@ def get_parser(parser=None):
 
     parser.add_argument("config", help="Configuration yaml file.")
     parser.add_argument(
-        "--verbose",
+        "--verbosity",
         default=2,
         type=int,
         help="Increase output verbosity. 0: Error, 1: Warning, 2: Info(default), 3: Debug",
     )
-    parser.add_argument("--ys", type=int, default=date.year, help="Start year.")
-    parser.add_argument("--ms", type=int, default=date.month, help="Start month.")
-    parser.add_argument("--ds", type=int, default=1, help="Start day.")
-    parser.add_argument("--ye", type=int, default=date.year, help="End year.")
-    parser.add_argument("--me", type=int, default=date.month, help="End month.")
-    parser.add_argument("--de", type=int, default=date.day, help="End day.")
+
+    parser.add_argument(
+        "--start_time",
+        type=parse_time,
+        default=None,
+        help="Start time for query in ISO format. Takes priority over the "
+        "config file. Defaults to the config value, else day before yesterday.",
+    )
+    parser.add_argument(
+        "--stop_time",
+        type=parse_time,
+        default=None,
+        help="Stop time for query in ISO format. Takes priority over the "
+        "config file. Defaults to the config value, else yesterday.",
+    )
+
     parser.add_argument(
         "-t", "--tag", type=str, default=None, help="Observation tag filter."
     )
     parser.add_argument(
-        "--scan_type",
+        "--sub_type",
         type=str,
         default="cmb",
         help="Observation subtype to select.",
@@ -1125,16 +1150,12 @@ def get_parser(parser=None):
 
 def main(
     config: str,
-    verbose: Optional[int] = 2,
-    ys: Optional[int] = date.year,
-    ms: Optional[int] = date.month,
-    ds: Optional[int] = 1,
-    ye: Optional[int] = date.year,
-    me: Optional[int] = date.month,
-    de: Optional[int] = date.day,
+    start_time: Optional[dtime.datetime] = None,
+    stop_time: Optional[dtime.datetime] = None,
+    verbosity: Optional[int] = 2,
     tag: Optional[str] = None,
     circle_plt_save_path: Optional[str] = None,
-    scan_type: Optional[str] = "cmb",
+    sub_type: Optional[str] = "cmb",
     platform: Optional[str] = "satp1",
 ):
     """Run the full FPA metrics pipeline: bin, compute metrics, flag, and plot.
@@ -1143,14 +1164,10 @@ def main(
         config (str): Path to the configuration yaml file. Must contain
             ``contexts.ctx_path1/2/3`` entries giving the context file for
             each platform, and an ``hk`` block (see :func:`load_az_temp`).
-        verbose (int, optional): Logging verbosity. 0: Error, 1: Warning,
+        start_time (str, optional): Start query time, ISO format YYYY-MM-DD.
+        stop_time (str, optional): Stop query time, ISO format YYYY-MM-DD.
+        verbosity (int, optional): Logging verbosity. 0: Error, 1: Warning,
             2: Info, 3: Debug. Defaults to 2.
-        ys (int, optional): Start year. Defaults to the current year.
-        ms (int, optional): Start month. Defaults to the current month.
-        ds (int, optional): Start day. Defaults to 1.
-        ye (int, optional): End year. Defaults to the current year.
-        me (int, optional): End month. Defaults to the current month.
-        de (int, optional): End day. Defaults to the current day.
         tag (str, optional): Observation tag filter. Defaults to None.
         circle_plt_save_path (str, optional): Directory in which to save the
             az circle summary plot. Defaults to None.
@@ -1159,15 +1176,8 @@ def main(
         platform (str, optional): Telescope platform ("satp1", "satp2" or
             "satp3"). Defaults to "satp1".
     """
-    # Set verbose
-    if verbose == 0:
-        logger.setLevel(logging.ERROR)
-    elif verbose == 1:
-        logger.setLevel(logging.WARNING)
-    elif verbose == 2:
-        logger.setLevel(logging.INFO)
-    elif verbose == 3:
-        logger.setLevel(logging.DEBUG)
+    # Reuses the logger created at import and updates its verbosity.
+    init_logger("make_fpa_temp_metrics", "make_fpa_temp_metrics: ", verbosity=verbosity)
 
     with open(config) as f:
         configs = yaml.safe_load(f)
@@ -1179,38 +1189,23 @@ def main(
     ctx = core.Context(configs["ctx_path"])
     setpoint = settings["setpoint"]
 
-    # Set args
-    if "ys" in configs.keys():
-        if configs["ys"] == "yesterday":
-            ys = (date - dtime.timedelta(days=1)).year
-        else:
-            ys = configs["ys"]
-    if "ms" in configs.keys():
-        if configs["ms"] == "yesterday":
-            ms = (date - dtime.timedelta(days=1)).month
-        else:
-            ms = configs["ms"]
-    if "ds" in configs.keys():
-        if configs["ds"] == "yesterday":
-            ds = (date - dtime.timedelta(days=1)).day
-        else:
-            ds = configs["ds"]
+    # Query window priority: command line > config file > default (last day).
+    defaults = {
+        "start_time": date - dtime.timedelta(days=2),
+        "stop_time": date - dtime.timedelta(days=1),
+    }
+    times = {}
+    for key, cli_value in (("start_time", start_time), ("stop_time", stop_time)):
+        value = cli_value if cli_value is not None else configs.get(key)
+        times[key] = to_datetime(value if value is not None else defaults[key])
+    start_time, stop_time = times["start_time"], times["stop_time"]
 
-    if "ye" in configs.keys():
-        if configs["ye"] == "today":
-            ye = date.year
-        else:
-            ye = configs["ye"]
-    if "me" in configs.keys():
-        if configs["me"] == "today":
-            me = date.month
-        else:
-            me = configs["me"]
-    if "de" in configs.keys():
-        if configs["de"] == "today":
-            de = date.day
-        else:
-            de = configs["de"]
+    ys = start_time.year
+    ms = start_time.month
+    ds = start_time.day
+    ye = stop_time.year
+    me = stop_time.month
+    de = stop_time.day
 
     if "tag" in configs.keys():
         tag = configs["tag"]
@@ -1227,7 +1222,7 @@ def main(
         me=me,
         de=de,
         tag=tag,
-        scan_type=scan_type,
+        sub_type=sub_type,
     )
     logger.info("Made dataframes")
 
@@ -1242,7 +1237,9 @@ def main(
     logger.info("finished computing metrics")
 
     logger.info("trying to analyze metrics")
-    cnt_ret = metric_analyzer(metric_dict, save_path=None, platform=platform)
+    cnt_ret = metric_analyzer(
+        metric_dict, save_path=None, threshold_values=configs["threshold_values"]
+    )
 
     if has_obs:
         logger.info("trying to save circle plot")
