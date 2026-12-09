@@ -97,7 +97,6 @@ class PointingJitter(Operator):
     # Other Inputs
     boresight_azel = Unicode(
         defaults.boresight_azel,
-        allow_none=True,
         help="Observation shared key for boresight Az/El",
     )
 
@@ -109,7 +108,6 @@ class PointingJitter(Operator):
 
     boresight_radec = Unicode(
         defaults.boresight_radec,
-        allow_none=True,
         help="Observation shared key for boresight RA/Dec",
     )
 
@@ -274,7 +272,8 @@ class PointingJitter(Operator):
                     (self.boresight_azel, self.boresight_azel_out),
                     (self.boresight_radec, self.boresight_radec_out),
                 ):
-                    key_out = key_out or key_in
+                    if key_out is None:
+                        key_out = key_in
                     if key_out not in ob.shared:
                         # Assigns to the output key if it doesn't exist yet
                         ob.shared.create_column(
