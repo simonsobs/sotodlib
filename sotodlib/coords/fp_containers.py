@@ -2100,8 +2100,6 @@ class FocalPlaneCollection:
         static : bool
             What to set `self.static` to after freezing.
         """
-        if self.pad:
-            return
         self.static = True
         self._weights_stat = self._weights_dyn
         self._data_stat = self._data_dyn
@@ -2205,7 +2203,10 @@ class FocalPlaneCollection:
     @property
     def _transform_dyn(self) -> Transform:
         if self.pad or np.sum(self.wmsk) == 0:
-            return self.parent.cm_transform
+            to_ret = self.parent.cm_transform
+            if self.autofreeze:
+                self._transform_stat = to_ret
+            return to_ret
         return _get_aff(self, "data", "template", "weights", "_transform_stat", True)
 
     @property
@@ -2983,9 +2984,12 @@ class PointingSystem:
                     fp.freeze(True)
                 ot.freeze(True, True, False)
             rx.freeze(True)
-            # Refreeze the OT norx case
+            # Refreeze the OT norx case and also refreeze padded fps
             for ot in rx.optics_tubes:
                 ot.freeze(True, False, True)
+                for fp in ot.focal_planes:
+                    if fp.pad:
+                        fp.freeze(True)
         self.set_static(static)
 
     def set_thaw(self, static: bool, thaw_meas: Optional[list[str]] = None):
