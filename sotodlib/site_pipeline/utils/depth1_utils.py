@@ -50,6 +50,7 @@ DEPTH1MAPMAKER_DEFAULTS = {
     "update_delay": None,
     "min_dur": 300,
     "pretend_now_is": None,
+    "cut_type": "full"
 }
 
 SENS_LIMITS = {
@@ -407,7 +408,7 @@ def create_mapmaker_config(
     config.update({k: v for k, v in args.items() if v is not None})
 
     # Certain fields are required. Check if they are all supplied here
-    required_fields = ["area", "context"]
+    required_fields = ["area", "context", "preprocess_config"]
     for req in required_fields:
         if req not in config.keys():
             raise KeyError(
