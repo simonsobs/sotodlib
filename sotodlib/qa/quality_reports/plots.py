@@ -184,7 +184,7 @@ class ObsEfficiencyPlots:
     heatmap: go.Figure
 
 
-def wafer_obs_efficiency(d: ReportData, nsegs: int=2000, good_pwv_lim: float=3) -> ObsEfficiencyPlots:
+def wafer_obs_efficiency(d: ReportData, nsegs: int=10080, good_pwv_lim: float=3) -> ObsEfficiencyPlots:
     """Plot heatmap of wafer vs time and pie chart showing observation efficiency"""
 
     def wafer_index(o, wafer, wafers, platform):

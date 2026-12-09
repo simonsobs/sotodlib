@@ -29,19 +29,6 @@ from sotodlib.io.ancil.pwv import (
 )
 
 
-logger = logging.getLogger(__name__)
-
-for h in logger.handlers[:]:
-    logger.removeHandler(h)
-
-handler = logging.StreamHandler(sys.stdout)
-handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
-
-logger.addHandler(handler)
-logger.setLevel(logging.INFO)
-logger.propagate = False
-
-
 class ReportDataConfig:
     def __init__(
         self,
@@ -60,7 +47,8 @@ class ReportDataConfig:
         make_cov_map: bool = True,
         cal_targets: Optional[List[str]] = None,
         show_hk_pb: bool = False,
-        noise_scale_factor: float = 1
+        noise_scale_factor: float = 1,
+        logger: Optional[logging.Logger] = None
     ) -> None:
         self.ctx_path: str = ctx_path
         self.platform: Literal["satp1", "satp2", "satp3", "lat"] = platform
@@ -73,25 +61,34 @@ class ReportDataConfig:
         self.show_hk_pb: bool = show_hk_pb
         self.make_cov_map = make_cov_map
         self.noise_scale_factor = noise_scale_factor
+        self.logger = logger if logger is not None else logging.getLogger(__name__)
 
         if cal_targets is None:
             self.cal_targets = ["jupiter", "saturn", "tau_A", "tauA", "cenA", "mars"]
         else:
             self.cal_targets = cal_targets
 
-        if isinstance(start_time, (int, float)):
-            self.start_time: dt.datetime = dt.datetime.fromtimestamp(start_time)
-        elif isinstance(start_time, str):
-            self.start_time = dt.datetime.fromisoformat(start_time)
-        else:
-            self.start_time = start_time
+        def convert_to_datetime(
+            time: Union[dt.datetime, int, float, str],
+        ) -> dt.datetime:
+            if isinstance(time, (int, float)):
+                return dt.datetime.fromtimestamp(
+                    time,
+                    tz=dt.timezone.utc,
+                )
 
-        if isinstance(stop_time, (int, float)):
-            self.stop_time: dt.datetime = dt.datetime.fromtimestamp(stop_time)
-        elif isinstance(stop_time, str):
-            self.stop_time = dt.datetime.fromisoformat(stop_time)
-        else:
-            self.stop_time = stop_time
+            if isinstance(time, str):
+                time = dt.datetime.fromisoformat(time)
+
+            if isinstance(time, dt.datetime):
+                if time.tzinfo is None:
+                    return time.replace(tzinfo=dt.timezone.utc)
+                return time.astimezone(dt.timezone.utc)
+
+            raise TypeError(f"Could not convert type {type(time)} to datetime")
+
+        self.start_time = convert_to_datetime(start_time)
+        self.stop_time = convert_to_datetime(stop_time)
 
         self.hk_cfg = hk_cfg
 
@@ -155,8 +152,16 @@ class ObsInfo:
                 else np.nan
             ),
 
-            el_center=get("el_center") or np.nan,
-            hwp_freq_mean=get("hwp_freq_mean") or np.nan,
+            el_center=(
+                get("el_center")
+                if get("el_center") is not None
+                else np.nan
+            ),
+            hwp_freq_mean=(
+                get("hwp_freq_mean")
+                if get("hwp_freq_mean") is not None
+                else np.nan
+            ),
         )
 
     def __repr__(self):
@@ -170,7 +175,9 @@ def get_apex_data(cfg: ReportDataConfig):
     """
     APEX_DATA_URL = 'http://archive.eso.org/wdb/wdb/eso/meteo_apex/query'
 
-    request = requests.post(APEX_DATA_URL, data={
+    request = requests.post(
+        APEX_DATA_URL,
+        data={
             'wdbo': 'csv/download',
             'max_rows_returned': 999999,
             'start_date': cfg.start_time.strftime('%Y-%m-%dT%H:%M:%S') + '..' \
@@ -178,7 +185,10 @@ def get_apex_data(cfg: ReportDataConfig):
             'tab_pwv': 'on',
             'shutter': 'SHUTTER_OPEN',
             #'tab_shutter': 'on',
-        })
+        },
+        timeout=30,
+    )
+    request.raise_for_status()
 
     # check if any data was found
     lines = request.text.splitlines()
@@ -194,10 +204,16 @@ def get_apex_data(cfg: ReportDataConfig):
 
     def date_converter(d):
         if isinstance(d, bytes):
-            naive_dt = dt.datetime.fromisoformat(d.decode('utf-8'))
+            value = d.decode("utf-8")
         else:
-            naive_dt = dt.datetime.fromisoformat(d)
-        return naive_dt.replace(tzinfo=dt.timezone.utc)
+            value = d
+
+        parsed = dt.datetime.fromisoformat(value)
+
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=dt.timezone.utc)
+
+        return parsed.astimezone(dt.timezone.utc)
 
     data = np.genfromtxt(
         StringIO(request.text),
@@ -205,6 +221,7 @@ def get_apex_data(cfg: ReportDataConfig):
         converters={0: date_converter},
         dtype=[('dates', dt.datetime), ('pwv', float)],
     )
+    data = np.atleast_1d(data)
 
     outdata = {'timestamps':[d.timestamp() for d in data['dates']],
                'pwv':data['pwv']}
@@ -250,40 +267,58 @@ def get_and_merge_apex_pwv(cfg: ReportDataConfig, toco_pwv=None):
     except Exception as e:
         errmsg = f"{type(e)}: {e}"
         tb = "".join(traceback.format_tb(e.__traceback__))
-        logger.error(f"get_apex_data failed with {errmsg}\n{tb}")
+        cfg.logger.error(f"get_apex_data failed with {errmsg}\n{tb}")
         apex = None
 
     if apex is not None:
-        times = np.asarray(apex["timestamps"])
-        pwv = np.asarray(apex["pwv"])
+        times = np.asarray(apex["timestamps"], dtype=float)
+        pwv = np.asarray(apex["pwv"], dtype=float)
 
-        m = pwv < 999
-        apex = (
-            times[m],
-            apex_to_tocolin_250701(pwv[m]),
-        )
+        m = np.isfinite(times) & np.isfinite(pwv) & (pwv < 999)
+        if np.any(m):
+            apex = (
+                times[m],
+                apex_to_tocolin_250701(pwv[m]),
+            )
+        else:
+            apex = None
 
     if toco_pwv is not None:
-        times = np.asarray(toco_pwv[0])
-        pwv = np.asarray(toco_pwv[1])
+        times = np.asarray(toco_pwv[0], dtype=float)
+        pwv = np.asarray(toco_pwv[1], dtype=float)
 
-        m = (pwv > 0) & (pwv <= 3)
-        toco_pwv = (
-            times[m],
-            defeature_toco_250701(pwv[m]),
-        )
+        m = np.isfinite(times) & np.isfinite(pwv) & (pwv > 0) & (pwv <= 3)
+        if np.any(m):
+            toco_pwv = (
+                times[m],
+                defeature_toco_250701(pwv[m]),
+            )
+        else:
+            toco_pwv = None
 
     if apex is None and toco_pwv is None:
         return None
 
     if apex is None:
-        return toco_pwv
+        order = np.argsort(toco_pwv[0])
+        return toco_pwv[0][order], toco_pwv[1][order]
 
     if toco_pwv is None:
-        return apex
+        order = np.argsort(apex[0])
+        return apex[0][order], apex[1][order]
 
-    times = np.concatenate([toco_pwv[0], apex[0]])
-    pwv = np.concatenate([toco_pwv[1], apex[1]])
+    # Prefer TOCO where TOCO provides coverage.  APEX is retained outside
+    # the TOCO time span so overlapping sources do not double-weight means.
+    toco_order = np.argsort(toco_pwv[0])
+    toco_times = np.asarray(toco_pwv[0])[toco_order]
+    toco_values = np.asarray(toco_pwv[1])[toco_order]
+
+    apex_times = np.asarray(apex[0])
+    apex_values = np.asarray(apex[1])
+    keep_apex = (apex_times < toco_times[0]) | (apex_times > toco_times[-1])
+
+    times = np.concatenate([toco_times, apex_times[keep_apex]])
+    pwv = np.concatenate([toco_values, apex_values[keep_apex]])
 
     order = np.argsort(times)
 
@@ -320,10 +355,10 @@ def load_influx_data(cfg: ReportDataConfig) -> pd.DataFrame:
     missing_keys = [key for key in keys if key not in df]
 
     if missing_keys:
-        logger.warning(f"missing keys from influxdb: {missing_keys}")
+        cfg.logger.warning(f"missing keys from influxdb: {missing_keys}")
         return None
 
-    df["time"] = pd.to_datetime(df["time"])
+    df["time"] = pd.to_datetime(df["time"], utc=True)
     df["timestamp"] = df["time"].apply(lambda x: x.timestamp())
 
     return df
@@ -441,7 +476,7 @@ def merge_influx_and_obs_list(df: pd.DataFrame, obs_list: List[ObsInfo], platfor
             )
 
 
-def populate_hkdb_fields(hkdb_data, pwv, obs_list):
+def populate_hkdb_fields(hkdb_data, pwv, obs_list, cfg: ReportDataConfig):
     """
     Attach weather + PWV data to obs_list.
     """
@@ -458,13 +493,19 @@ def populate_hkdb_fields(hkdb_data, pwv, obs_list):
         m = (times >= obs.start_time) & (times <= obs.stop_time)
         if not np.any(m):
             return np.nan
-        return np.nanmean(values[m])
+
+        vals = np.asarray(values[m])
+        vals = vals[np.isfinite(vals)]
+        if len(vals) == 0:
+            return np.nan
+
+        return np.mean(vals)
 
     for attr, (key, post_mask) in fields.items():
 
         if attr == "pwv":
             if pwv is None:
-                logger.warning("\tPWV data not found")
+                cfg.logger.warning("\tPWV data not found")
                 for o in obs_list:
                     o.pwv = np.nan
                 continue
@@ -483,7 +524,7 @@ def populate_hkdb_fields(hkdb_data, pwv, obs_list):
             continue
 
         if hkdb_data is None or key not in hkdb_data:
-            logger.warning(f"\t{attr} data not found")
+            cfg.logger.warning(f"\t{attr} data not found")
             for o in obs_list:
                 setattr(o, attr, np.nan)
             continue
@@ -503,19 +544,14 @@ class Footprint:
 
     Attributes
     -------------
-    obs_id: str
-        Observation ID of the scan.
-    target: str
-        Calibration target of the footprint.
-    xi_p: np.ndarray
-        Xi of the source relative to the boresight over the course of the scan.
-    eta_p: np.ndarray
-        Eta of the source relative to the boresight over the course of the scan.
-    bounds: np.ndarray
-        Array of coordinates that define the boundary of the footprint.
-        This is what will be plotted, as the full source coordinates is too much
-        data. This is computed by taking the alpha-shape of the source
-        coordinates.
+    wafer: str
+        Wafer slot associated with the calibration footprint.
+    source: str
+        Calibration source name.
+    count: int
+        Number of observations contributing to this footprint.
+    obsids: List[str]
+        Observation IDs contributing to this footprint.
     """
 
     wafer: str
@@ -524,22 +560,38 @@ class Footprint:
     obsids: List[str]
 
     def to_h5(self, group: h5py.Group):
-        """
-        Store a footprint in an hdf5 group.
-        """
-        group.attrs["target"] = self.target
-        group.attrs["obs_id"] = self.obs_id
-        group.create_dataset("wafers", data=','.join(wafers.astype(str)))
+        """Store a footprint in an hdf5 group."""
+        group.attrs["wafer"] = self.wafer
+        group.attrs["source"] = self.source
+        group.attrs["count"] = self.count
+        group.create_dataset(
+            "obsids",
+            data=np.asarray(self.obsids, dtype=h5py.string_dtype(encoding="utf-8")),
+        )
 
     @classmethod
     def from_h5(cls, group: h5py.Group) -> "Footprint":
-        """Convert from an hdf5 group into a footprint object"""
-        fp = cls(
-            obs_id=group.attrs["obs_id"],
-            target=group.attrs["target"],
-            wafers=np.array(group["wafers"]),
+        """Convert from an hdf5 group into a footprint object."""
+        wafer = group.attrs["wafer"]
+        source = group.attrs["source"]
+
+        if isinstance(wafer, bytes):
+            wafer = wafer.decode("utf-8")
+        if isinstance(source, bytes):
+            source = source.decode("utf-8")
+
+        obsids = []
+        for obs_id in np.atleast_1d(group["obsids"][()]):
+            if isinstance(obs_id, bytes):
+                obs_id = obs_id.decode("utf-8")
+            obsids.append(str(obs_id))
+
+        return cls(
+            wafer=str(wafer),
+            source=str(source),
+            count=int(group.attrs["count"]),
+            obsids=obsids,
         )
-        return fp
 
 
 @dataclass
@@ -575,7 +627,7 @@ class ReportData:
     def build(cls, cfg: ReportDataConfig) -> "ReportData":
         ctx = Context(cfg.ctx_path)
 
-        logger.info("Building obs List")
+        cfg.logger.info("Building obs List")
         rows = ctx.obsdb.query(
             f"start_time >= {cfg.start_time.timestamp()} and "
             f"start_time <= {cfg.stop_time.timestamp()}"
@@ -592,7 +644,7 @@ class ReportData:
             obs_list[i].obs_tags = ",".join(obs_tags.get(o["obs_id"], []))
 
         if cfg.longterm_obs_file is not None:
-            logger.info("Getting longterm data")
+            cfg.logger.info("Getting longterm data")
             longterm_obs_df = cls.load(cfg.longterm_obs_file)
         else:
             longterm_obs_df = None
@@ -600,10 +652,10 @@ class ReportData:
         # hkdb
         if cfg.load_hkdb:
             try:
-                logger.info("Getting hkdb data")
+                cfg.logger.info("Getting hkdb data")
                 hkdb_data = load_hkdb(cfg)
             except Exception as e:
-                logger.error(f"load_hkdb failed with {e}")
+                cfg.logger.error(f"load_hkdb failed with {e}")
                 hkdb_data = None
         else:
             hkdb_data = None
@@ -617,27 +669,27 @@ class ReportData:
         else:
             toco_pwv = None
 
-        logger.info("Merging Toco and APEX PWV")
+        cfg.logger.info("Merging Toco and APEX PWV")
         pwv = get_and_merge_apex_pwv(cfg, toco_pwv)
 
-        logger.info("Loading Influx data")
+        cfg.logger.info("Loading Influx data")
         influx_df = load_influx_data(cfg)
 
         if influx_df is not None:
-            logger.info("Merging InfluxDb data with obs list")
+            cfg.logger.info("Merging InfluxDb data with obs list")
             merge_influx_and_obs_list(influx_df, obs_list, cfg.platform, cfg.noise_scale_factor)
         else:
-            logger.warning("InfluxDb data not found")
+            cfg.logger.warning("InfluxDb data not found")
 
         # Get hkdb params for each obs
-        populate_hkdb_fields(hkdb_data, pwv, obs_list)
+        populate_hkdb_fields(hkdb_data, pwv, obs_list, cfg)
 
         data: "ReportData" = cls(
             cfg=cfg, obs_list=obs_list, pwv=pwv, longterm_obs_df=longterm_obs_df
         )
 
         if cfg.load_source_footprints:
-            logger.info("Loading Source Footprints")
+            cfg.logger.info("Loading Source Footprints")
             source_footprints = get_source_footprints(data)
             data.source_footprints = source_footprints
 
@@ -649,18 +701,57 @@ class ReportData:
         Save compiled data to an H5 file.
         """
         with h5py.File(data_path, "w" if overwrite else "a") as hdf:
-            d = self.cfg.__dict__.copy()
-            for k, v in d.items():
-                if isinstance(v, dt.datetime):
-                    d[k] = v.isoformat()
-                else:
-                    try:
-                        d[k] = v
-                    except:
-                        raise Exception(f"Key: {k} cannot be converted to h5.")
+            def make_jsonable(value):
+                if isinstance(value, dt.datetime):
+                    return value.isoformat()
+                if isinstance(value, np.generic):
+                    return value.item()
+                if isinstance(value, dict):
+                    return {
+                        str(k): make_jsonable(v)
+                        for k, v in value.items()
+                    }
+                if isinstance(value, (list, tuple)):
+                    return [make_jsonable(v) for v in value]
+                if value is None or isinstance(value, (str, int, float, bool)):
+                    return value
+
+                try:
+                    dataclass_fields = fields(value)
+                except TypeError:
+                    dataclass_fields = None
+
+                if dataclass_fields is not None:
+                    return {
+                        f.name: make_jsonable(getattr(value, f.name))
+                        for f in dataclass_fields
+                    }
+
+                if hasattr(value, "__dict__"):
+                    return {
+                        k: make_jsonable(v)
+                        for k, v in vars(value).items()
+                        if not k.startswith("_")
+                    }
+
+                raise TypeError(
+                    f"Config value of type {type(value).__name__} "
+                    "cannot be serialized to JSON"
+                )
+
+            d = {
+                k: make_jsonable(v)
+                for k, v in self.cfg.__dict__.items()
+                if k != "logger"
+            }
+
+            try:
+                cfg_json = json.dumps(d)
+            except (TypeError, ValueError) as e:
+                raise TypeError(f"Could not serialize report config: {e}") from e
 
             if "cfg" not in hdf.attrs:
-                hdf.attrs["cfg"] = json.dumps(d)
+                hdf.attrs["cfg"] = cfg_json
 
             for obs in self.obs_list:
                 if obs.obs_id not in hdf:
@@ -685,6 +776,8 @@ class ReportData:
                         g.attrs[k] = str(v)
 
             if update_footprints and self.source_footprints is not None:
+                if "source_footprints" in hdf:
+                    del hdf["source_footprints"]
                 fp_grp = hdf.create_group("source_footprints")
                 wafers = np.array([fp.wafer for fp in self.source_footprints], dtype='S')
                 sources = np.array([fp.source for fp in self.source_footprints], dtype='S')
@@ -760,7 +853,7 @@ def get_source_footprints(d: ReportData) -> List[Footprint]:
     db = ManifestDb(d.cfg.preprocess_sourcedb_path)
     entries = db.inspect()
     source_obs_list = []
-    for entry in db.inspect():
+    for entry in entries:
         if (float(entry['obs:obs_id'].split('_')[1]) >= d.cfg.start_time.timestamp()) & \
         (float(entry['obs:obs_id'].split('_')[1]) <= d.cfg.stop_time.timestamp()):
             source_obs_list.append(entry['obs:obs_id'])
