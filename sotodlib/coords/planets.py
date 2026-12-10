@@ -868,6 +868,10 @@ def make_map(tod, center_on=None, scan_coords=True, thread_algo=False,
                     filename.format(map=f'{group_label}_map', **info))
                 w.astype('float32').write(
                     filename.format(map=f'{group_label}_weights', **info))
+        if filename is not None:
+            write_det_weights(tod, filename.format(map='detweights', **info).
+                              replace('.fits', '.h5'), 'detweights',
+                              det_weights=det_weights)
         return output
 
     with MmTimer('project signal and weight maps'):
