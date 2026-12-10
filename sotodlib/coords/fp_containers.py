@@ -87,7 +87,7 @@ def make_pm_manifestdb(system: PointingSystem, db_path: str, h5_path: str):
         for epoch_name in pm.epoch.split("+"):
             epoch = epoch_dict[epoch_name]
             for cover in epoch.covers:
-                dataset = f"/pointing_models/{pm_idx}_{pm.epoch}"
+                dataset = f"/pointing_models/{pm_idx}_{pm.epoch}/parameters"
                 key = (cover.start, cover.stop)
                 if key in seen:
                     raise ValueError(
@@ -121,7 +121,7 @@ def make_manifestdb(system: PointingSystem, field: str, db_path: str, h5_path: s
         os.remove(db_path)
     scheme = metadata.ManifestScheme()
     scheme.add_range_match("obs:timestamp")
-    scheme.add_exact_match("array")
+    scheme.add_exact_match("dets:wafer.array")
     scheme.add_data_field("dataset")
     mdb = metadata.ManifestDb(scheme=scheme)
     mdb.to_file(db_path)
@@ -190,7 +190,7 @@ def make_per_obs_manifestdb(
         os.remove(db_path)
     scheme = metadata.ManifestScheme()
     scheme.add_exact_match("obs:obs_id")
-    scheme.add_exact_match("array")
+    scheme.add_exact_match("dets:wafer.array")
     scheme.add_data_field("dataset")
     mdb = metadata.ManifestDb(scheme=scheme)
     mdb.to_file(db_path)
