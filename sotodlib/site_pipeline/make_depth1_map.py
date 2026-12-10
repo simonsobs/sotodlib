@@ -316,8 +316,16 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
     # Set up logging.
     L = mapmaking.init(level=mapmaking.DEBUG, rank=comm.rank)
 
+    ncpu = comm.gather(len(os.sched_getaffinity(0)), root=0)  # called by all ranks
     if comm.rank == 0:
-        L.debug(f"Depth1 mapmaker config: {args}")
+        run_info = {
+            "ranks": comm.size,
+            "ranks_per_group": comm_intra.size,
+            "omp_num_threads": os.environ.get("OMP_NUM_THREADS", "unset"),
+            "cpus_per_rank": min(ncpu) if min(ncpu) == max(ncpu) else f"{min(ncpu)}-{max(ncpu)}",
+        }
+        L.debug(f"Depth1 mapmaker config: {args | run_info}")
+
     # set up the preprocessing
     preproc = _get_config(args["preprocess_config"])
 
