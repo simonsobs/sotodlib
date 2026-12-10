@@ -161,6 +161,10 @@ class HkFrame(Base):
         Ending ctime of the frame
     """
     __tablename__ = 'hk_frames'
+    __table_args__ = (db.UniqueConstraint(
+        'file_id',
+        'byte_offset',
+    ),)
     id = db.Column(db.Integer, primary_key=True)
     file_id = db.Column(db.Integer, db.ForeignKey('hk_files.id'),
                         index=True)  # index required on postgres, or
@@ -275,7 +279,8 @@ def update_file_index(hkcfg: HkConfig, session=None, subdirs=None,
 def get_frames_from_file(
     hkcfg: HkConfig,
     file: HkFile,
-    return_on_fail=True
+    return_on_fail=True,
+    last_known_frame_offset: int=None,
 ) -> List[HkFrame]:
     """
     Returns HkFile and HkFrame objects corresponding to a given hk file.
@@ -288,6 +293,9 @@ def get_frames_from_file(
         If True, if there is a runtime error while reading the g3 file (usually
         caused by a forced shutdown), the function will still return parsed
         frames.
+    last_known_frame_offset : int
+        If provided, then frames at offsets up to and including the one at
+        this offset will be ignored and not returned.
 
     Returns
     ---------
@@ -299,10 +307,15 @@ def get_frames_from_file(
         path = str(file.path)
     else:
         path = os.path.join(hkcfg.hk_root, str(file.path))
-    reader = so3g.G3IndexedReader(path)
+    reader = spt3g_core.G3Reader(path)
+
+    if last_known_frame_offset is None:
+        last_known_frame_offset = -1
+    else:
+        reader.seek(last_known_frame_offset)
 
     while True:
-        byte_offset = reader.Tell()
+        byte_offset = reader.tell()
         try:
             frame = reader.Process(None)
         except RuntimeError:
@@ -313,6 +326,8 @@ def get_frames_from_file(
                 raise
         if not frame:
             break
+        elif byte_offset <= last_known_frame_offset:
+            continue
         else:
             frame = frame[0]
 
@@ -374,6 +389,42 @@ def update_frame_index(hkcfg: HkConfig, session=None):
             report['new_files_failed'] += 1
 
     return report
+
+
+def update_file_records(cfg: Union[HkConfig, str],
+                        existing_file: HkFile,
+                        reset=False):
+    """For an already indexed file, check for any new frames, incorporate
+    them into the HkFrame table, and update the timestamps, size and
+    mod_time of the File entry.
+
+    If reset=True, then existing HkFrame for the file are dropped and
+    the file is fully rescanned.
+
+    """
+    if isinstance(cfg, str):
+        cfg = HkConfig.from_yaml(cfg)
+    hkdb = HkDb(cfg)
+    with hkdb.Session.begin() as session:
+        file = session.query(HkFile).filter(HkFile.id == existing_file.id).one_or_none()
+        if reset:
+            session.query(HkFrame).filter(HkFrame.id == file.id).delete(synchronize_session=False)
+            last_known = None
+            file.start_time = 1 << 32
+            file.end_time = 0
+        else:
+            last_known = session.query(db.func.max(HkFrame.byte_offset)) \
+                                .filter(HkFrame.file_id == file.id).scalar()
+        new_frames = get_frames_from_file(cfg, file, last_known_frame_offset=last_known)
+        if len(new_frames) > 0:
+            file.start_time = min(file.start_time, *[f.start_time for f in new_frames])
+            file.end_time = max(file.end_time, *[f.end_time for f in new_frames])
+        full_path = os.path.join(cfg.hk_root, str(file.path))
+        file.size = os.path.getsize(full_path)
+        file.mod_time = os.path.getmtime(full_path)
+        session.add_all(new_frames)
+        session.commit()
+    return len(new_frames)
 
 
 def update_index_all(cfg: Union[HkConfig, str], subdirs=None,
@@ -438,6 +489,43 @@ def get_files_info(hkcfg: HkConfig, index_status=None, limit=None):
     rows = q.all()
     session.close()
     return rows
+
+
+def deduplicate_frame_info(hkcfg: HkConfig, pattern: str, dry_run: bool=False):
+    """Read the frame info for file(s) whose path matches the
+    sql-compatible pattern.  Duplicate frame records (as determined by
+    byte_offset) will be removed.  A dict mapping matched path to the
+    number of removed records is returned.  If you specify
+    dry_run=True, the record counts are returned, but the changes to
+    DB are not applied.
+
+    Duplicate entries should not occur, given uniqueness constraints,
+    but older dbs might persist without those constraints.
+
+    """
+    hkdb = HkDb(hkcfg)
+    with hkdb.Session.begin() as session:
+        files = session.query(HkFile) \
+                       .filter(HkFile.path.like(pattern)) \
+                       .order_by(HkFile.path)
+        counts = {}
+        for f in files:
+            counts[f.path] = 0
+            frames = session.query(HkFrame) \
+                            .filter(HkFrame.file_id == f.id) \
+                            .order_by(HkFrame.byte_offset)
+            last_bo = -1
+            for fr in frames:
+                if fr.byte_offset == last_bo:
+                    counts[f.path] += 1
+                    if not dry_run:
+                        session.delete(fr)
+                else:
+                    last_bo = fr.byte_offset
+
+        if not dry_run:
+            session.commit()
+    return counts
 
 
 #####################
@@ -641,9 +729,9 @@ def load_hk(load_spec: Union[LoadSpec, dict], show_pb=False,
     pb = tqdm(total=nframes, disable=(not show_pb))
     for path in sorted(list(file_spec.keys())):
         offsets = file_spec[path]
-        reader = so3g.G3IndexedReader(path)
+        reader = spt3g_core.G3Reader(path)
         for offset in sorted(offsets):
-            reader.Seek(offset)
+            reader.seek(offset)
             frame = reader.Process(None)[0]
             addr = frame['address']
             _, agent, _, feed = addr.split('.')

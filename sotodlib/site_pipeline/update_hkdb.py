@@ -41,6 +41,13 @@ def get_parser(parser=None):
     sp.add_argument('--pattern', '-p', help=
                     "sql pattern to match with (e.g. '%%_17244_%%')")
 
+    # reset-files
+    sp = sps.add_parser('clean-duplicates', help="Scan frames table for files "
+                        "matching a pattern and remove any duplicate rows.")
+    sp.add_argument('--pattern', '-p', help=
+                    "sql pattern to match with (e.g. '%%_17244_%%')")
+    sp.add_argument('--dry-run', action='store_true')
+
     return parser
 
 
@@ -94,6 +101,11 @@ def cli_main(**kw):
     elif cmd == 'reset-files':
         n = hkdb.reset_failed_files(cfg, pattern=kw.get('pattern'))
         print(f'Changed {n} entries.')
+
+    elif cmd == 'clean-duplicates':
+        counts = hkdb.deduplicate_frame_info(cfg, pattern=kw.get('pattern'), dry_run=kw.get('dry_run'))
+        for k, v in counts.items():
+            print(f'Found {v} duplicate frame rows in {k}')
 
 
 def simple_update(cfg_file: str, retry_failed: bool=False):
