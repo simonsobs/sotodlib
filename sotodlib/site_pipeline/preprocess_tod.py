@@ -366,7 +366,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                         for gb, g in zip(group_by, group):
                             tags['dets:' + gb] = g
 
-                        if errors[0] is not None:
+                        if errors[0] not in (None, PreprocessErrors.LoadSuccess):
                             jstate = JState.failed
                             jerror = errors[0]
                         else:

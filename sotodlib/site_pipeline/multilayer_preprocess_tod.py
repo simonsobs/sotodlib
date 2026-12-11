@@ -473,7 +473,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                         init_job = tags_to_job_init.get(frozenset(tags.items()), None)
                         proc_job = tags_to_job_proc.get(frozenset(tags.items()), None)
 
-                        if errors[0] is not None:
+                        if errors[0] not in (None, pp_util.PreprocessErrors.LoadSuccess):
                             jstate = JState.failed
                             jerror = errors[0]
                         else:
