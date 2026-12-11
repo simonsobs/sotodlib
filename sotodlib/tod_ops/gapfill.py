@@ -400,7 +400,7 @@ def fill_glitches(aman, nbuf=10, use_pca=False, order=1, modes=3, signal=None,
     use_pca : bool
         Whether or not to fill glitches using pca model. Default is False
     order : int
-        Order of the polynomial gap filling when use_pca=False. Default is 1.
+        Order of the polynomial used for interpolation. Default is 1.
     modes : int
         Number of modes in the pca to use if pca=True. Default is 3.
     signal : ndarray or None
