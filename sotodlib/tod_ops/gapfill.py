@@ -384,7 +384,7 @@ def get_contaminated_ranges(good_flags, bad_flags):
     return contam
 
 
-def fill_glitches(aman, nbuf=10, use_pca=False, modes=3, signal=None,
+def fill_glitches(aman, nbuf=10, use_pca=False, order=1, modes=3, signal=None,
                   glitch_flags=None, in_place=True, wrap=None):
     """
     This function fills pre-computed glitches provided by the caller in
@@ -399,6 +399,8 @@ def fill_glitches(aman, nbuf=10, use_pca=False, modes=3, signal=None,
         Number of buffer samples to use in polynomial gap filling.
     use_pca : bool
         Whether or not to fill glitches using pca model. Default is False
+    order : int
+        Order of the polynomial used for interpolation. Default is 1.
     modes : int
         Number of modes in the pca to use if pca=True. Default is 3.
     signal : ndarray or None
@@ -438,7 +440,7 @@ def fill_glitches(aman, nbuf=10, use_pca=False, modes=3, signal=None,
 
     # Polyfill
     gaps = get_gap_fill(aman, nbuf=nbuf, flags=glitch_flags,
-                        signal=np.float32(sig))
+                        order=order, signal=np.float32(sig))
     sig = gaps.swap(aman, signal=sig)
     
     #PCA Fill

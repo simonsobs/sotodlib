@@ -1538,6 +1538,7 @@ class GlitchFill(_Preprocess):
       - name: "glitchfill"
         signal: "hwpss_remove"
         flags: "glitches.glitch_flags" # optional
+        use_aman: False
         process:
           nbuf: 10
           use_pca: False
@@ -1553,6 +1554,7 @@ class GlitchFill(_Preprocess):
     def __init__(self, step_cfgs):
         self.signal = step_cfgs.get('signal', 'signal')
         self.flags = step_cfgs.get('flags')
+        self.use_aman = step_cfgs.get('use_aman', False)
         self.save_name = None
 
         super().__init__(step_cfgs)
@@ -1561,7 +1563,10 @@ class GlitchFill(_Preprocess):
         if data_aman is not None:
             raise NotImplementedError("No support for using data AxisManager in process")
         if self.flags is not None:
-            glitch_flags=proc_aman.get(self.flags)
+            if self.use_aman:
+                glitch_flags=aman.get(self.flags)
+            else:
+                glitch_flags=proc_aman.get(self.flags)
             tod_ops.gapfill.fill_glitches(
                 aman, signal=aman[self.signal],
                 glitch_flags=glitch_flags,
