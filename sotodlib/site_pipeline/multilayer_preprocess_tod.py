@@ -213,6 +213,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
     jobdb_path, jdb_batch_size = pp_util.get_jobdb_config(configs_proc)
     if jobdb_path is not None:
         jdb = JobManager(sqlite_file=jobdb_path)
+        pp_util.clear_stale_jobdb_locks(jdb, logger)
          # get init jobs
         new_init_jobs = []
         init_jobs = jdb.get_jobs(jclass="init")

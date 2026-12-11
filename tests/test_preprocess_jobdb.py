@@ -1,3 +1,4 @@
+import logging
 import os
 import tempfile
 import unittest
@@ -82,6 +83,31 @@ class TestPreprocessJobDb(unittest.TestCase):
             self.assertTrue(all(job.jstate == jobdb.JState.open for job in result))
             self.assertIsNone(result[0].lock)
             self.assertEqual(result[1].lock_owner, "other")
+
+    def test_stale_locks_cleared_before_update(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            manager = jobdb.JobManager(
+                sqlite_file=os.path.join(tempdir, "jobs.sqlite")
+            )
+            for index in range(2):
+                manager.create_job(
+                    "init", {"obs:obs_id": str(index), "error": None}
+                )
+            # a killed run leaves a lock behind
+            manager.lock(manager.get_jobs(jclass="init")[1], owner="dead")
+
+            preprocess_util.clear_stale_jobdb_locks(
+                manager, logging.getLogger("test")
+            )
+            jobs = manager.get_jobs(jclass="init", jstate=jobdb.JState.open)
+            preprocess_util.update_jobdb(manager, [
+                {"job": job, "jstate": jobdb.JState.done, "error": None}
+                for job in jobs
+            ])
+
+            result = manager.get_jobs(jclass="init")
+            self.assertTrue(all(job.jstate == jobdb.JState.done for job in result))
+            self.assertTrue(all(job.lock is None for job in result))
 
 
 if __name__ == "__main__":

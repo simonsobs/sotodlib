@@ -77,6 +77,19 @@ def get_jobdb_config(configs):
     return (None if path is None else os.fspath(path)), batch_size
 
 
+def clear_stale_jobdb_locks(jdb, logger):
+    """Clear JobDB locks left behind by an interrupted run.
+
+    Assumes a single pipeline run per JobDB: any lock present at startup
+    belongs to a run that was killed between locking and unlocking.
+    """
+    stale = jdb.get_jobs(locked=True)
+    if stale:
+        logger.warning(f"Clearing {len(stale)} stale JobDB locks from an "
+                       "interrupted run.")
+        jdb.clear_locks(stale)
+
+
 def update_jobdb(jdb, updates):
     """Apply a batch of preprocessing state updates to JobDB.
 
