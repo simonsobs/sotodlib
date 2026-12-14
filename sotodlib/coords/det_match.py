@@ -259,7 +259,7 @@ class ResSet:
     def from_array(cls, arr, name=None, ignore_extra_fields=True):
         """
         Creates a ResSet from a numpy structured array (resulting from
-        ``as_array`` method). 
+        ``as_array`` method).
 
         Args
         -----
@@ -309,8 +309,7 @@ class ResSet:
         return np.array(data, dtype=dtype)
 
     @classmethod
-    def from_aman(cls, aman, stream_id, det_cal=None, name=None, pointing: Optional[AxisManager]=None,
-                 ignore_north_south=False):
+    def from_aman(cls, aman, stream_id, det_cal=None, name=None, pointing: Optional[AxisManager]=None):
         """
         Load a resonator set from a Context object based on an obs_id
 
@@ -331,7 +330,9 @@ class ResSet:
         m = aman.det_info.stream_id == stream_id
         if not np.any(m):
             raise ValueError(f"No channels with stream_id {stream_id} in obs")
-        
+
+        wafer_slot = aman.det_info.wafer_slot[m][0]
+
         if det_cal is None:
             det_cal = aman.det_cal
         north_is_highband = get_north_is_highband(
@@ -340,7 +341,7 @@ class ResSet:
         resonators = []
         for i, ri in enumerate(np.where(m)[0]):
             band, channel = aman.det_info.smurf.band[ri], aman.det_info.smurf.channel[ri]
-            if not ignore_north_south:
+            if wafer_slot != "ws.":
                 is_north = north_is_highband ^ (band < 4)
             else:
                 is_north = 1
@@ -363,8 +364,8 @@ class ResSet:
         return cls(resonators, name=name)
 
     @classmethod
-    def from_tunefile(cls, tunefile, name=None, north_is_highband=True,
-                      resfit_file=None, bgmap_file=None, ignore_north_south=False):
+    def from_tunefile(cls, tunefile, wafer_slot, name=None, north_is_highband=True,
+                      resfit_file=None, bgmap_file=None):
         """
         Creates an instance based on a smurf-tune file. If a resfit or bgmap
         file is included, that data will be added to the Resonance objects as
@@ -373,6 +374,8 @@ class ResSet:
         Args:
             tunefile (str):
                 Path to Pysmurf tunefile
+            wafer_slot (str):
+                The wafer slot (ws0, ws., etc.) to load
             name (str):
                 Name to label this ResSet
             north_is_highband (bool):
@@ -391,7 +394,7 @@ class ResSet:
                 continue
 
             for res_idx, d in _v['resonances'].items():
-                if not ignore_north_south:
+                if wafer_slot != "ws.":
                     is_north = north_is_highband ^ (band < 4)
                 else:
                     is_north = 1
@@ -416,8 +419,7 @@ class ResSet:
 
     @classmethod
     def from_wafer_info_file(cls, wafer_info_file, array_name, name=None,
-                             pt_cfg: Optional[PointingConfig]=None,
-                             ignore_north_south=False):
+                             pt_cfg: Optional[PointingConfig]=None):
         """
         Initialize a ResSet from a wafer info file. This is a file that contains
         detector design information.
@@ -447,10 +449,7 @@ class ResSet:
         resonators = []
         idx = 0
         for r in wafer_array:
-            if not ignore_north_south:
-                is_north = r['dets:wafer.coax'] == b'N'
-            else:
-                is_north = 1
+            is_north = r['dets:wafer.coax'] == b'N'
             kwargs = dict(
                 idx=idx,
                 det_id=r['dets:det_id'].decode(),
@@ -491,9 +490,8 @@ class ResSet:
         return cls(resonators, name=name)
 
     @classmethod
-    def from_solutions(cls, sol_file, north_is_highband=True, name=None,
-                       fp_pars=None, platform='LAT', zemax_path=None,
-                       ignore_north_south=False):
+    def from_solutions(cls, sol_file, wafer_slot, north_is_highband=True, name=None,
+                       fp_pars=None, platform='LAT', zemax_path=None):
         """
         Creates an instance from an input-solution file. This will include both design data, along with smurf-band
         and smurf-channel info. Resonance frequencies used here are the VNA
@@ -502,11 +500,13 @@ class ResSet:
         Args:
             sol_file (str):
                 Path to solutions file
-            name (str):
-                Name to label this ResSet
+            wafer_slot (str):
+                The wafer solutions to load.
             north_is_highband (bool):
                 True if the north-side of the array corresponds to bands
                 4-8
+            name (str):
+                Name to label this ResSet
             fp_pars (dict):
                 Result of the function ``sotododlib.coords.optics.get_ufm_to_fp_pars``. If this is None, detector positions will
                 not be mapped to pointing angles.
@@ -528,7 +528,7 @@ class ResSet:
                 labels[i] = labels[i].strip()
 
             # Helper needed for when sol file has saved ints as floats
-            def _int(val, null_val=None): 
+            def _int(val, null_val=None):
                 is_null = (val == 'null' or val == '')
                 if is_null and null_val is not None:
                     return null_val
@@ -541,7 +541,7 @@ class ResSet:
                     continue
                 # is_north = north_is_highband ^ (_int(d['smurf_band']) < 4)
                 # is_north = d['is_north'].lower().strip() == 'true'
-                if not ignore_north_south:
+                if wafer_slot != "ws.":
                     is_north = _int(d['bias_line']) < 6
                 else:
                     is_north = 1
@@ -1088,7 +1088,7 @@ def plot_match_freqs(m: Match, is_north=True, show_offset=False, xlim=None):
     for r1, r2 in m.get_match_iter(include_unmatched=False):
         if r1.is_north != is_north:
             continue
-        ax.plot([r1.res_freq, r2.res_freq+offset], [yw, 1-yw], 
+        ax.plot([r1.res_freq, r2.res_freq+offset], [yw, 1-yw],
                 c='grey', alpha=.3)
 
     ax.set_yticks([yw/2, 1-yw/2])
