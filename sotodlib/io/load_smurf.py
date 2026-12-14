@@ -116,6 +116,32 @@ def get_sample_timestamps(frame):
         times = np.array([t.time / spt3g_core.G3Units.s for t in frame["data"].times()])
         return times, TimingParadigm.G3Timestream
 
+def check_frame_counters( frame ):
+    """check counters in frame are doing what we want them to do.
+    bookbinder also checks but we'll see these warnings faster
+    """
+    fo = frame.get('primary', None)
+    if fo is None:
+        return  False # no good timing without primary
+    key_map = {k: i for i, k in enumerate(fo.names)}
+    c0 = fo.data[ key_map['Counter0']]
+    c2 = fo.data[ key_map['Counter2']]
+
+    s, ns = split_ts_bits(c2)
+    # Add 20 years in seconds (accounting for leap years) to handle
+    # offset between EPICS time referenced to 1990 relative to UNIX time.
+    c2 = s + ns*1e-9 + 5*(4*365 + 1)*24*60*60
+
+    # check all counters are incrementing
+    counters = np.all( np.diff( c0 ) != 0 ) 
+    counters = counters and np.all( np.diff( c2 ) != 0)
+    
+        # Look for evidence of counters de-syncing. 
+    stat = c2-(c0/480000) - np.round(c2-(c0/480000))
+    counters = counters and (
+        (np.ptp(stat)<0.001) and (np.abs(np.mean(stat))<0.0025)
+    )
+    return counters
 
 def _file_has_end_frames(filename):
     ended = False
@@ -168,12 +194,12 @@ class G3tSmurf:
 
         Args
         -----
-            archive_path: path
+            archive_path: str
                 Path to the data directory
-            db_path: path, optional
+            db_path: str, optional
                 Path to the sqlite file. Defaults to
                 ``<archive_path>/frames.db``
-            meta_path: path, optional
+            meta_path: str, optional
                 Path of directory containing smurf related metadata (ie. channel
                 assignments). Required for full functionality.
             echo: bool, optional
@@ -331,6 +357,16 @@ class G3tSmurf:
             agent.time = time
             session.commit()
 
+    def get_observation(self, obs_id, session=None, ):
+        """
+            get the observation object for obs_id
+        """
+        if session is None:
+            session = self.Session()
+        return session.query(Observations).filter(
+            Observations.obs_id==obs_id
+        ).one_or_none()
+
     def add_file(self, path, session, overwrite=False):
         """
         Indexes a single file and adds it to the sqlite database. Creates a
@@ -339,7 +375,7 @@ class G3tSmurf:
 
         Args
         ----
-            path: path
+            path: str
                 Path of the file to index
             session : SQLAlchemy session
                 Current, active sqlalchemy session
@@ -450,18 +486,7 @@ class G3tSmurf:
                         timing = timing and (
                             frame.get("timing_paradigm", "") == "High Precision"
                         )
-                    fo = frame.get('primary', None)
-                    if fo is None:
-                        timing = False # no good timing without primary
-                    else:
-                        key_map = {k: i for i, k in enumerate(fo.names)}
-                        counters = np.all(
-                            np.diff( fo.data[ key_map['Counter0']] ) != 0 
-                        ) and np.all( 
-                            np.diff( fo.data[ key_map['Counter2']] ) != 0
-                        )
-                        # check all counters are incrementing
-                        timing = timing and counters 
+                    timing = timing and check_frame_counters(frame)
 
                 else:
                     db_frame.n_samples = data.n_samples
@@ -498,6 +523,9 @@ class G3tSmurf:
                 logger.debug(f"file {db_file.name} is an observation")
                 self.add_new_observation_from_status(status, session)
 
+    
+
+        
     def index_archive(
         self,
         stop_at_error=False,
@@ -557,7 +585,9 @@ class G3tSmurf:
 
         ## files must be updated in sequencial order. otherwise we may end up
         ## with more TuneSets than are necessary
-        for f in tqdm(sorted(files), disable=(not show_pb)):
+        for i,f in tqdm(enumerate(sorted(files)), disable=(not show_pb)):
+            if (i % 25) == 0:
+                logger.info(f"Have indexed {i} of {len(files)} files.")
             try:
                 self.add_file(os.path.join(root, f), session)
                 session.commit()
@@ -642,7 +672,7 @@ class G3tSmurf:
             assignemnt
         cha : string
             The file name of the channel assignment
-        cha_path : path
+        cha_path : str
             The absolute path to the channel assignment
         session : SQLAlchemy Session
             The active session
@@ -719,7 +749,7 @@ class G3tSmurf:
 
         Args
         -------
-        tune_path : path
+        tune_path : str
             The absolute path to the tune file
         ctime : int
             ctime of SMuRF Action
@@ -779,7 +809,7 @@ class G3tSmurf:
             The stream id for the particular SMuRF slot
         ctime : int
             The ctime of the SMuRF action called to create the tuning file.
-        tune_path : path
+        tune_path : str
             The absolute path to the tune file
         session : SQLAlchemy Session
             The active session
@@ -884,6 +914,7 @@ class G3tSmurf:
             session,
             calibration=(status.tags[0] == "oper"),
             session_id=status.session_id,
+            status=status,
         )
 
     def add_new_observation(
@@ -895,6 +926,7 @@ class G3tSmurf:
         calibration,
         session_id=None,
         max_early=5,
+        status=None,
     ):
         """Add new entry to the observation table. Called by the
         index_metadata function.
@@ -914,6 +946,9 @@ class G3tSmurf:
             session id, if known, for timestream files that should go with the observations
         max_early : int (optional)
             Buffer time to allow the g3 file to be earlier than the smurf action
+        status: SmurfStatus (optional)
+            We're often making observations straight from a status object so 
+            this can be used to prevent reloading that status object
         """
 
         if session_id is None:
@@ -950,6 +985,7 @@ class G3tSmurf:
         )
         logger.debug(f"Observations {obs_id} already exists")
 
+        ## if observation does not exist, create one
         if obs is None:
             db_file = session.query(Files)
             db_file = db_file.filter(
@@ -965,7 +1001,9 @@ class G3tSmurf:
                     return
             
             # Verify the files we found match with Observation
-            status = SmurfStatus.from_file(db_file.name)
+            if status is None:
+                status = SmurfStatus.from_file(db_file.name)
+            
             if status.action is not None:
                 assert status.action == action_name
                 assert status.action_timestamp == action_ctime
@@ -1001,6 +1039,7 @@ class G3tSmurf:
                 obs,
                 session,
                 max_early=max_early,
+                status=status,
             )
 
     def update_observation_files(
@@ -1010,6 +1049,7 @@ class G3tSmurf:
         max_early=5, 
         force=False, 
         force_stop=False,
+        status=None,
     ):
         """Update existing observation. A separate function to make it easier
         to deal with partial data transfers. See add_new_observation for args
@@ -1028,6 +1068,9 @@ class G3tSmurf:
             of the current file list. Useful for completing observations where
             computer systems crashed/restarted during the observations so no end
             frames were written.
+        status: SmurfStatus (optional)
+            We're often making and updating observations straight from a status object so 
+            this can be used to prevent reloading that status object
         """
 
         if not force and obs.stop is not None:
@@ -1054,7 +1097,10 @@ class G3tSmurf:
         obs.start = flist[0].start
 
         ## Load Status Information
-        status = SmurfStatus.from_file(flist[0].name)
+        if status is None:
+            status = SmurfStatus.from_file(flist[0].name)
+        assert status.session_id == obs.timestamp, "status does not match observation"
+        assert status.stream_id  == obs.stream_id, "status does not match observation"
 
         # Add any tags from the status
         if len(status.tags) > 0:
@@ -1455,7 +1501,7 @@ class G3tSmurf:
                 if len(x) < 1:
                     logger.error(
                         f"No data points before update time for agent "
-                        f"{agent} in file {db_agent.hkfile.filename}?"
+                        f"{agent} in file {db_field.hkfile.filename}?"
                     )
                 max_time = max(data[db_field.field][1][x])
             else:
@@ -1980,119 +2026,9 @@ class G3tSmurf:
             time (timestamp): Time at which you want the rogue status
 
         Returns:
-            status (SmurfStatus instance): object indexing of rogue variables
-            at specified time.
+            SmurfStatus: object indexing of rogue variables at specified time.
         """
         return SmurfStatus.from_time(time, self, stream_id=stream_id, show_pb=show_pb)
-
-def dump_DetDb(archive, detdb_file):
-    """
-    Take a G3tSmurf archive and create a a DetDb of the type used with Context
-
-    Args
-    -----
-        archive : G3tSmurf instance
-        detdb_file : filename
-    """
-    my_db = core.metadata.DetDb(map_file=detdb_file)
-    my_db.create_table("base", column_defs=[])
-    column_defs = [
-        "'band' int",
-        "'channel' int",
-        "'frequency' float",
-        "'chan_assignment' int",
-    ]
-    my_db.create_table("smurf", column_defs=column_defs)
-
-    ddb_list = my_db.dets()["name"]
-    session = archive.Session()
-    channels = session.query(Channels).all()
-    msk = np.where([ch.name not in ddb_list for ch in channels])[0].astype(int)
-    for ch in tqdm(np.array(channels)[msk]):
-        my_db.get_id(name=ch.name)
-        my_db.add_props(
-            "smurf",
-            ch.name,
-            band=ch.band,
-            channel=ch.channel,
-            frequency=ch.frequency,
-            chan_assignment=ch.chan_assignment.ctime,
-        )
-    session.close()
-    return my_db
-
-def make_DetDb_single_obs(obsfiledb, obs_id):
-    # find relevant files to get status
-    c = obsfiledb.conn.execute(
-        "select name from files " "where obs_id=?" + "order by start", (obs_id,)
-    )
-
-    flist = [row[0] for row in c]
-
-    # load status
-    # for now, assume this is always the start of an obs so this won't break
-    status = SmurfStatus.from_file(flist[0])
-
-    # Pulling very specific pieces from get_channel_info. This isn't the best way to do this
-    # but just want something that minimally works right now and I'll clean it up for PR
-
-    # this should not be hardcoded but it is for now
-    mask = None
-
-    ch_list = np.arange(status.num_chans)
-    ch_map = np.zeros(
-        len(ch_list),
-        dtype=[
-            ("idx", int),
-            ("rchannel", np.str_, 30),
-            ("band", int),
-            ("channel", int),
-            ("freqs", float),
-        ],
-    )
-
-    ch_map["idx"] = ch_list
-    ch_map = _get_channel_mapping(status, ch_map)
-    ruids = _get_detset_channel_names(status, ch_map, obsfiledb)
-
-    # right now, require specific path to detdb, no helping userf
-    detdb = core.metadata.DetDb()
-
-    base_defs = [
-        "'readout_id' str",
-    ]
-    column_defs = [
-        "'band' int",
-        "'channel' int",
-        "'res_frequency' float",
-    ]
-
-    detdb.create_table("base", base_defs)
-    detdb.create_table("smurf", column_defs)
-
-    for i, ch in tqdm(enumerate(ch_map)):
-        detdb.get_id(ruids[i])
-        detdb.add_props("base", ruids[i], readout_id=ruids[i], commit=False)
-        detdb.add_props(
-            "smurf",
-            ruids[i],
-            band=ch["band"].item(),
-            channel=ch["channel"].item(),
-            res_frequency=ch["freqs"].item(),
-            commit=False,
-        )
-
-    detdb.conn.commit()
-    return detdb
-
-def obs_detdb_context_hook(ctx, obs_id, *args, **kwargs):
-    ddb = make_DetDb_single_obs(ctx.obsfiledb, obs_id)
-    ctx.obs_detdb = ddb
-    return ddb
-
-core.Context.hook_sets["obs_detdb_load"] = {
-    "before-use-detdb": obs_detdb_context_hook,
-}
 
 class SmurfStatus:
     """
@@ -2210,11 +2146,15 @@ class SmurfStatus:
         self.aman = self.aman.wrap("filter_gain", self.filter_gain)
         self.filter_order = self.status.get(f"{filter_root}.Order")
         self.aman = self.aman.wrap("filter_order", self.filter_order)
-        self.filter_enabled = not self.status.get("{filter_root}.Disable")
+        self.filter_enabled = not self.status.get(f"{filter_root}.Disable")
         self.aman = self.aman.wrap("filter_enabled", self.filter_enabled)
 
         ds_root = "AMCc.SmurfProcessor.Downsampler"
-        self.downsample_factor = self.status.get(f"{ds_root}.Factor")
+        # pysmurf renamed Downsampler.Factor to InternalFactor (pysmurf #717);
+        # older status dumps carry the old name.
+        self.downsample_factor = self.status.get(
+            f"{ds_root}.InternalFactor", self.status.get(f"{ds_root}.Factor")
+        )
         self.aman = self.aman.wrap("downsample_factor", self.downsample_factor)
         self.downsample_enabled = not self.status.get(f"{ds_root}.Disable")
 
@@ -2231,8 +2171,12 @@ class SmurfStatus:
             band_root = band_roots[band]
             band_center = self.status.get(f"{band_root}.bandCenterMHz")
             subband_offset = self.status.get(f"{band_root}.toneFrequencyOffsetMHz")
+            # Firmware >= MicrowaveMuxBpEthGen2 v2.3.0 (rogue 6 list variables)
+            # names the per-channel offset array in MHz centerFrequencyMHz;
+            # older status dumps carry centerFrequencyArray.
             channel_offset = self.status.get(
-                f"{band_root}.CryoChannels.centerFrequencyArray"
+                f"{band_root}.CryoChannels.centerFrequencyMHz",
+                self.status.get(f"{band_root}.CryoChannels.centerFrequencyArray"),
             )
 
             # Skip band if one of these fields is None
@@ -2452,7 +2396,7 @@ class SmurfStatus:
         return self.mask_inv[band, chan]
 
 def get_channel_mask(
-    ch_list, status, archive=None, obsfiledb=None, ignore_missing=True
+    ch_list, status, archive=None, ignore_missing=True
 ):
     """Take a list of desired channels and parse them so the different
     data loading functions can load them.
@@ -2465,15 +2409,13 @@ def get_channel_mask(
 
         * int : index of channel in file. Useful for batching.
         * (int, int) : band, channel
-        * string : channel name (requires archive or obsfiledb)
+        * string : channel name (requires archive)
         * float : frequency in the smurf status (or should we use channel assignment?)
 
     status : SmurfStatus instance
         Status to use to generate channel loading mask
     archive : G3tSmurf instance
         Archive used to search for channel names / frequencies
-    obsfiledb : ObsFileDb instance
-        ObsFileDb used to search for channel names if archive is None
     ignore_missing : bool
         If true, will not raise errors if a requested channel is not found
 
@@ -2530,19 +2472,9 @@ def get_channel_mask(
                             )
                         continue
                     b, c = channel.band, channel.channel
-                elif obsfiledb is not None:
-                    c = obsfiledb.conn.execute(
-                        "select band,channel from channels where name=?", (ch,)
-                    )
-                    c = [(r[0], r[1]) for r in c]
-                    if len(c) == 0:
-                        if not ignore_missing:
-                            raise ValueError(f"channel {ch} not found in obsfiledb")
-                        continue
-                    b, c = c[0]
                 else:
                     raise ValueError(
-                        "Need G3tSmurf Archive or Obsfiledb to pass channel names"
+                        "Need G3tSmurf Archive to pass channel names"
                     )
 
                 idx = status.mask_inv[b, c]
@@ -2633,76 +2565,6 @@ def _get_tuneset_channel_names(status, ch_map, archive):
     session.close()
     return ruids
 
-def _get_detset_channel_names(status, ch_map, obsfiledb):
-    """Update channel maps with name from obsfiledb"""
-    # tune file in status
-    if status.tune is not None and len(status.tune) > 0:
-        c = obsfiledb.conn.execute(
-            "select tuneset_id from tunes " "where name=?",
-            (Tunes.get_name_from_status(status),),
-        )
-        temp = [r[0] for r in c]
-
-        if len(temp) == 0:
-            ## check for backward compatibility with old naming scheme. May 2023
-            c = obsfiledb.conn.execute(
-                "select tuneset_id from tunes " "where name=?", (status.tune,)
-            )
-            temp = [r[0] for r in c]
-            if len(temp) == 0:
-                logger.error(f"Tuneset id for {status.tune} not found")
-
-        tuneset_id = temp[0]
-
-    else:
-        logger.info("Tune information not in SmurfStatus, using most recent Tune")
-        c = obsfiledb.conn.execute(
-            "select tuneset_id from tunes " "where start<=? " "order by start desc",
-            (dt.datetime.utcfromtimestamp(status.start),),
-        )
-        tuneset_id = [r[0] for r in c][0]
-
-    c = obsfiledb.conn.execute("select name from tunesets " "where id=?", (tuneset_id,))
-    tuneset = [r[0] for r in c][0]
-
-    c = obsfiledb.conn.execute("select det from detsets " "where name=?", (tuneset,))
-    detsets = [r[0] for r in c]
-
-    ruids = []
-
-    if len(detsets) == 0:
-        logger.warning(
-            "Found no detsets related to this observation, is the database incomplete?"
-        )
-
-        for i in range(len(ch_map)):
-            ruids.append(
-                "sch_NONE_{}_{:03d}".format(ch_map["band"][i], ch_map["channel"][i])
-            )
-        return ruids
-
-    sql = "select band,channel,name from channels where name in ({seq})".format(
-        seq=",".join(["?"] * len(detsets))
-    )
-    c = obsfiledb.conn.execute(sql, detsets)
-    bands, channels, names = zip(*[(r[0], r[1], r[2]) for r in c])
-
-    for i in range(len(ch_map)):
-        try:
-            msk = np.all(
-                [ch_map["band"][i] == bands, ch_map["channel"][i] == channels], axis=0
-            )
-            j = np.where(msk)[0][0]
-            ruids.append(names[j])
-        except:
-            logger.debug(f"Information retrival error for Detector {ch_map[i]}")
-            ruids.append(
-                "sch_NONE_{}_{:03d}".format(ch_map["band"][i], ch_map["channel"][i])
-            )
-            continue
-
-    return ruids
-
 def _get_channel_mapping(status, ch_map):
     """Generate baseline channel map from status object"""
     for i, ch in enumerate(ch_map["idx"]):
@@ -2723,7 +2585,6 @@ def get_channel_info(
     status,
     mask=None,
     archive=None,
-    obsfiledb=None,
     det_axis="dets",
 ):
     """Create the Channel Info Section of a G3tSmurf AxisManager
@@ -2747,8 +2608,6 @@ def get_channel_info(
         mask to select which channels to use (and possibly re-order them)
     archive : G3tSmurf instance (optionl)
         G3tSmurf instance for looking for tunes/tunesets
-    obsfiledb : ObsfileDb instance (optional)
-        ObsfileDb instance for det names / band / channel
 
     Returns
     --------
@@ -2775,8 +2634,6 @@ def get_channel_info(
 
     if archive is not None:
         ruids = _get_tuneset_channel_names(status, ch_map, archive)
-    elif obsfiledb is not None:
-        ruids = _get_detset_channel_names(status, ch_map, obsfiledb)
     else:
         ruids = None
 
@@ -2910,7 +2767,6 @@ def load_file(
     load_primary=True,
     status=None,
     archive=None,
-    obsfiledb=None,
     show_pb=True,
     det_axis="dets",
     linearize_timestamps=True,
@@ -2939,10 +2795,10 @@ def load_file(
           If true, loads the primary data fields, old .g3 files may not have
           these fields.
       archive : a G3tSmurf instance (optional)
-      obsfiledb : a ObsFileDb instance (optional, used when loading from context)
       status : a SmurfStatus Instance if we don't want to use the one from the
           first file
-      det_axis : name of the axis used for channels / detectors
+      det_axis : str
+          Name of the axis used for channels / detectors
       linearize_timestamps : bool
           sent to _get_timestamps. if true and using unix timing, linearize the timing
           based on the frame counter
@@ -3005,7 +2861,6 @@ def load_file(
             channels,
             status,
             archive=archive,
-            obsfiledb=obsfiledb,
             ignore_missing=ignore_missing,
         )
         is_many_channels = ch_mask.sum() >= len(ch_mask) * 0.5
@@ -3017,7 +2872,6 @@ def load_file(
         status,
         ch_mask,
         archive=archive,
-        obsfiledb=obsfiledb,
         det_axis=det_axis,
     )
 
@@ -3030,11 +2884,10 @@ def load_file(
     else:
         sample_start, sample_stop = samples
 
-        if archive is None and obsfiledb is None:
+        if archive is None:
             outs = _get_sample_info(filenames)
         else:
-            X = [archive if archive is not None else obsfiledb][0]
-            outs = [X.lookup_file(file) for file in filenames]
+            outs = [archive.lookup_file(file) for file in filenames]
         stop = sample_stop
         for filename, out in zip(filenames, outs):
             file_start, file_stop = out["sample_range"]
@@ -3156,32 +3009,3 @@ def load_file(
     aman.wrap("flags", core.FlagManager.for_tod(aman, det_axis, "samps"))
 
     return aman
-
-def load_g3tsmurf_obs(db, obs_id, dets=None, samples=None, no_signal=None, **kwargs):
-    """Obsloader function for g3tsmurf data archives.
-
-    See API template, `sotodlib.core.context.obsloader_template`, for
-    details.
-
-    """
-    if any([v is not None for v in kwargs.values()]):
-        raise RuntimeError(
-            f"This loader function does not understand kwargs: f{kwargs}"
-        )
-    c = db.conn.execute(
-        "select name from files " "where obs_id=?" + "order by start", (obs_id,)
-    )
-    flist = [row[0] for row in c]
-    if no_signal is None:
-        no_signal = False
-    return load_file(
-        flist,
-        dets,
-        samples=samples,
-        obsfiledb=db,
-        no_signal=no_signal,
-        merge_det_info=False,
-    )
-
-
-core.OBSLOADER_REGISTRY["g3tsmurf"] = load_g3tsmurf_obs

@@ -229,11 +229,12 @@ data transfer status between the level 1 servers and the level 2 DAQ node.
 The user running this script must have read, write, and execute permissions to
 the database file in order to perform updates.
 
-Here is the information for this script:
-
-.. argparse::
-    :module: sotodlib.site_pipeline.update_g3tsmurf_db
-    :func: get_parser
+The command line arguments, the meaning of each configuration key, and the
+role this script plays in the wider Level 2 to Level 3 pipeline are documented
+on the :ref:`Data Packaging <data-packaging>` page; see
+:ref:`update_g3tsmurf_db <dpkg-update-g3tsmurf-db>` in particular.  The
+companion script for the housekeeping database is
+:ref:`update_g3thk_database <dpkg-update-g3thk-database>`.
 
 
 Utilities with G3tSmurf
@@ -299,31 +300,6 @@ an obs_id and a G3tSmurf instance and return paths or file lists.
 .. autofunction:: sotodlib.io.g3tsmurf_utils.get_obs_folder
 .. autofunction:: sotodlib.io.g3tsmurf_utils.get_obs_outputs 
 .. autofunction:: sotodlib.io.g3tsmurf_utils.get_obs_plots
-
-
-Usage with Context
-------------------
-
-The G3tSmurf database can be used with the larger `sotodlib` Context system.
-In this setup, the main G3tSmurf database is both the ObsFileDb and the ObsDb.
-
-A minimal example context yaml file is::
-
-    tags:
-        g3tsmurf_dir: '/path/to/things/smurf_context'
-
-    obsfiledb: '{g3tsmurf_dir}/g3t_smurf_db.db'
-    obsdb: '{g3tsmurf_dir}/g3t_smurf_db.db'
-
-    imports:
-    - sotodlib.io.load_smurf
-
-    context_hooks: 'obs_detdb_load'
-
-    obs_loader_type: 'g3tsmurf'
-
-    #metadata:
-  
 
 SmurfStatus
 -----------

@@ -186,7 +186,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
           update_delay: Optional[int] = None,
           tags: Optional[str] = None,
           planet_obs: bool = False,
-          verbosity: Optional[int] = None,
+          verbosity: int = 0,
           nproc: int = 4,
           compress: bool = False,
           run_from_jobdb: bool = False,
@@ -461,22 +461,10 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                                             _t.value = errors[0]
                                 else:
                                     j.jstate = JState.done
-    if raise_error:
-        n_obs_fail = 0
-        n_groups_fail = 0
-        for obs_id, out_meta in obs_errors.items():
-            if all(entry['error'] is not None for entry in out_meta):
-                n_obs_fail += 1
-                n_groups_fail += len(out_meta)
-            else:
-                for entry in out_meta:
-                    if entry['error'] is not None:
-                        n_groups_fail += 1
 
-        if n_groups_fail > 0:
-            raise RuntimeError(f"multilayer_preprocess_tod ended with {n_obs_fail}/{len(obs_errors)} "
-                               f"failed obsids and {n_groups_fail}/{len(run_list)} failed groups")
-    logger.info("multilayer_preprocess_tod is done")
+    logger.info(
+        pp_util.summarize_preprocess_errors(obs_errors, run_list, raise_error)
+    )
 
 
 def get_parser(parser=None):
@@ -550,8 +538,7 @@ def get_parser(parser=None):
     parser.add_argument(
         '--raise-error',
         help="Raise an error upon completion if any obsids or groups fail.",
-        type=bool,
-        default=False
+        action='store_true',
     )
     parser.add_argument(
         '--pb-path',
@@ -572,7 +559,7 @@ def main(configs_init: str,
          update_delay: Optional[int] = None,
          tags: Optional[List[str]] = None,
          planet_obs: bool = False,
-         verbosity: Optional[int] = None,
+         verbosity: int = 0,
          compress: bool = False,
          nproc: int = 4,
          run_from_jobdb: bool = False,

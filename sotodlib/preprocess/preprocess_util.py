@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 from tqdm import tqdm
 from sotodlib.hwp import hwp_angle_model
+from sotodlib.coords import pointing_model
+from sotodlib.coords.helpers import get_deflected_sightline
 from sotodlib.coords import demod as demod_mm
 from sotodlib.tod_ops import t2pleakage
 from sotodlib.core.flagman import has_any_cuts
@@ -48,6 +50,30 @@ class PreprocessErrors:
         tb = ''.join(traceback.format_tb(e.__traceback__))
 
         return errmsg, tb
+
+
+def summarize_preprocess_errors(obs_errors, run_list, raise_error=False):
+    """Count up number of failed preprocess groups and obs_ids."""
+    n_obs_fail = 0
+    n_groups_fail = 0
+
+    for out_meta in obs_errors.values():
+        n_failed = sum(entry["error"] is not None for entry in out_meta)
+
+        n_groups_fail += n_failed
+        if out_meta and n_failed == len(out_meta):
+            n_obs_fail += 1
+
+    msg = (
+        f"preprocessing is done with "
+        f"{n_obs_fail}/{len(obs_errors)} failed obsids "
+        f"and {n_groups_fail}/{len(run_list)} failed groups"
+    )
+
+    if raise_error and n_groups_fail > 0:
+        raise RuntimeError(msg)
+
+    return msg
 
 
 def _get_aman_encodings(encodings, field):
@@ -811,7 +837,8 @@ def multilayer_load_and_preprocess_sim(obs_id, configs_init, configs_proc,
                                        logger=None, init_only=False,
                                        ignore_cfg_check=False,
                                        data_amans=None,
-                                       interpol=None):
+                                       interpol=None,
+                                       apply_wobble=False):
     """Loads the saved information from the preprocessing pipeline from a
     reference and a dependent database, loads the signal from a (simulated)
     map into the AxisManager and runs the processing section of the pipeline
@@ -853,7 +880,11 @@ def multilayer_load_and_preprocess_sim(obs_id, configs_init, configs_proc,
         processing simulations (e.g. to provide a T2P template)
     interpol: str
         Optional. The sub-pixel interpolation to use in from_map
- 
+    apply_wobble: bool
+        If true, apply pointing wobble to boreight pointing.
+        This only works when all detectors belong to a single wafer_slot
+        and bandpass. See `coords.helpers.get_deflected_sightline`.
+        Defaults to False.
     Returns
     -------
     aman : core.AxisManager or None
@@ -923,8 +954,9 @@ def multilayer_load_and_preprocess_sim(obs_id, configs_init, configs_proc,
 
             aman = context_init.get_obs(meta_proc, no_signal=True)
 
-            # One needs to correct HWP model and gamma
+            # One needs to correct pointing, HWP model and gamma
             # before loading in the simulated map
+            pointing_model.apply_pointing_model(aman)
             aman = hwp_angle_model.apply_hwp_angle_model(aman)
             if "wiregrid_cal" in aman.det_info:
                 logger.info(f"gamma from wiregrid_cal")
@@ -932,10 +964,16 @@ def multilayer_load_and_preprocess_sim(obs_id, configs_init, configs_proc,
                     name="det_info.wiregrid_cal.gamma",
                     new_name="focal_plane.gamma"
                 )
+            logger.info("Reading in simulated map")
+            if apply_wobble and ("wobble_params" in aman):
+                logger.info("Apply pointing wobble")
+                sight = get_deflected_sightline(aman)
+            else:
+                sight = None
             aman.move("signal", None)
 
-            logger.info("Reading in simulated map")
-            demod_mm.from_map(aman, sim_map, wrap=True, modulated=True, interpol=interpol)
+            demod_mm.from_map(aman, sim_map, wrap=True, modulated=True,
+                              interpol=interpol, sight=sight)
 
             logger.info("Running initial pipeline")
             pipe_init.run(aman, aman.preprocess, sim=True)
@@ -1361,7 +1399,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             os.path.exists(configs_init['archive']['index'])
             and not db_init_exist
         ):
-            logger.warn(f"{obs_id}: {group} not found in init db and skip missing={skip_missing}")
+            logger.warning(f"{obs_id}: {group} not found in init db and skip missing={skip_missing}")
             return None, None, None, (PreprocessErrors.SkipMissingError, None, None)
         # proc db exists but entry not in proc db
         if (
@@ -1369,7 +1407,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             and os.path.exists(configs_proc['archive']['index'])
             and not db_proc_exist
         ):
-            logger.warn(f"{obs_id}: {group} not found in proc db and skip missing={skip_missing}")
+            logger.warning(f"{obs_id}: {group} not found in proc db and skip missing={skip_missing}")
             return None, None, None, (PreprocessErrors.SkipMissingError, None, None)
 
     # Cannot run if proc db exists but init db does not
@@ -1621,18 +1659,15 @@ def cleanup_mandb(out_dict, out_meta, errors, configs, logger=None, overwrite=Fa
                     if overwrite and dts in f_dest:
                         del f_dest[dts]
                     f_src.copy(f_src[f'{dts}'], f_dest, f'{dts}')
-                    for member in f_src[dts]:
-                        if isinstance(f_src[f'{dts}/{member}'], h5py.Dataset):
-                            f_src.copy(f_src[f'{dts}/{member}'], f_dest[f'{dts}'], f'{dts}/{member}')
 
         if db_manager is not None:
             # Use the batch manager
-            db_manager.add_entry(out_dict['db_data'], h5_path)
+            db_manager.add_entry(out_dict['db_data'], h5_path, replace=overwrite)
         else:
             # Use the original approach for backward compatibility
             db = get_preprocess_db(configs, group_by, logger)
-            if len(db.inspect(out_dict['db_data'])) == 0:
-                db.add_entry(out_dict['db_data'], h5_path)
+            if len(db.inspect(out_dict['db_data'])) == 0 or overwrite:
+                db.add_entry(out_dict['db_data'], h5_path, replace=overwrite)
             # make sure we close the db each time
             db.conn.close()
 
