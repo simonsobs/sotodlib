@@ -105,7 +105,10 @@ class CoaddMapmaker:
             start_time = start_time.timestamp()
         if isinstance(stop_time, dt.datetime):
             stop_time = stop_time.timestamp()
-        oname = f'{output_root}/{interval}/coadd_{time_str}_{band}_{split_label}'
+        if '+' in split_label:
+            oname = f'{output_root}/{interval}/coadd_{time_str}_{band}_full'
+        else:
+            oname = f'{output_root}/{interval}/coadd_{time_str}_{band}_{split_label}'
         self.logger.debug(f'output path prefix: {oname}')
 
         enmap.write_map(oname+'_map.fits', self.map_coadd, extra={'BUNIT':unit})
@@ -122,7 +125,10 @@ class CoaddMapmaker:
         cur = conn.cursor()
         col_names = ['telescope', 'freq_channel', 'split_label', 'prefix_path', 'geom_file_path', 'obslist', 'start_time', 'stop_time']
         placeholders = ','.join(['?'] * len(col_names))
-        row_values = [platform, band, split_label, oname, self.geom_file_path, self.data['obslist'], start_time, stop_time]
+        if '+' in split_label:
+            row_values = [platform, band, 'full', oname, self.geom_file_path, self.data['obslist'], start_time, stop_time]
+        else:
+            row_values = [platform, band, split_label, oname, self.geom_file_path, self.data['obslist'], start_time, stop_time]
         insert_stmt = f'INSERT OR REPLACE INTO {interval} ({",".join(col_names)}) VALUES ({placeholders})'
         cur.execute(insert_stmt, row_values)
         conn.commit()
@@ -149,41 +155,60 @@ def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
         start_time = start_time.timestamp()
     if isinstance(stop_time, dt.datetime):
         stop_time = stop_time.timestamp()
-       
     lower_interval = None
     coadd_atomic = False
+
     if (interval == 'weekly') or (interval == 'monthly'):
         lower_interval = 'daily'
     else:
         coadd_atomic = True
-    
+
     if lower_interval:
         logger.debug('Attempting to coadd from existing coadded maps')
+        # Carlos: the full existing coadds would already exist for daily maps, so here you would just call full from output db
         columns = ['telescope', 'freq_channel', 'split_label', 'prefix_path', 'geom_file_path', 'obslist', 'start_time', 'stop_time']
         conn = sqlite3.connect(output_db)
         cur = conn.cursor()
-        query_stmt = f"SELECT {','.join(columns)} FROM {lower_interval} WHERE telescope = ? AND freq_channel = ? AND split_label = ? AND start_time >= ? AND stop_time <= ?"
-        cur.execute(query_stmt, (platform,band,split_label,start_time,stop_time,))
+        if '+' in split_label:
+            query_stmt = f"SELECT {','.join(columns)} FROM {lower_interval} WHERE telescope = ? AND freq_channel = ? AND split_label = 'full' AND start_time >= ? AND stop_time <= ?"
+            cur.execute(query_stmt, (platform,band,start_time,stop_time,))
+        else:
+            query_stmt = f"SELECT {','.join(columns)} FROM {lower_interval} WHERE telescope = ? AND freq_channel = ? AND split_label = ? AND start_time >= ? AND stop_time <= ?"
+            cur.execute(query_stmt, (platform,band,split_label,start_time,stop_time,))
         rows = cur.fetchall()
         conn.close()
-        
+
         if len(rows) == 0:
             logger.debug('No existing coadds found. Coadding from atomic maps')
             coadd_atomic = True
-    
+
     if coadd_atomic:
         columns = ['obs_id', 'telescope', 'freq_channel', 'ctime', 'split_label', 'prefix_path']
         conn = sqlite3.connect(atomic_db)
         cur = conn.cursor()
+        # Carlos: when querying an atomic db, we need to always ask for actual maps, i.e. valid=True. There are some combinations such as ws0 and det_out
+        # which cannot exist. They are as rows in the atomic db but they are not real maps
         if '+' in band:
-            query_stmt = f"SELECT {','.join(columns)} FROM atomic WHERE telescope = ? AND split_label = ? AND ctime >= ? AND ctime <= ?"
-            cur.execute(query_stmt, (platform,split_label,start_time,stop_time,))
+            if '+' in split_label:
+                array = split_label.split('+')
+                # Carlos: this means that the full will be made from the joint splits
+                query_stmt = f"SELECT {','.join(columns)} FROM atomic WHERE telescope = ? AND (split_label = ? OR split_label = ?) AND ctime >= ? AND ctime <= ? AND valid=1"
+                cur.execute(query_stmt, (platform,array[0], array[1],start_time,stop_time,))
+            else:
+                query_stmt = f"SELECT {','.join(columns)} FROM atomic WHERE telescope = ? AND split_label = ? AND ctime >= ? AND ctime <= ? AND valid=1"
+                cur.execute(query_stmt, (platform,split_label,start_time,stop_time,))
         else:
-            query_stmt = f"SELECT {','.join(columns)} FROM atomic WHERE telescope = ? AND split_label = ? AND ctime >= ? AND ctime <= ? AND freq_channel = ?"
-            cur.execute(query_stmt, (platform,split_label,start_time,stop_time,band,))
+            if '+' in split_label:
+                array = split_label.split('+')
+                # Carlos: this means that the full will be made from the joint splits
+                query_stmt = f"SELECT {','.join(columns)} FROM atomic WHERE telescope = ? AND (split_label = ? OR split_label = ?) AND ctime >= ? AND ctime <= ? AND freq_channel = ? AND valid=1"
+                cur.execute(query_stmt, (platform,array[0],array[1],start_time,stop_time,band,))
+            else:
+                query_stmt = f"SELECT {','.join(columns)} FROM atomic WHERE telescope = ? AND split_label = ? AND ctime >= ? AND ctime <= ? AND freq_channel = ? AND valid=1"
+                cur.execute(query_stmt, (platform,split_label,start_time,stop_time,band,))
         rows = cur.fetchall()
         conn.close()
-        
+
     data = {}
     for col in columns:
         data[col] = []
@@ -203,12 +228,17 @@ def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
         data['coadd_atomic'] = False
     
     data['obslist'] = obslist
-    
+
     if not overwrite:
+        # Carlos: I think this loop is here just to check the map is not in the output db
         conn = sqlite3.connect(output_db)
         cur = conn.cursor()
-        query_stmt = f"SELECT * FROM {interval} WHERE telescope = ? AND freq_channel = ? AND split_label = ? AND start_time = ? AND stop_time = ? AND obslist = ?"
-        cur.execute(query_stmt, (platform,band,split_label,start_time,stop_time,obslist,))
+        if '+' in split_label:
+            query_stmt = f"SELECT * FROM {interval} WHERE telescope = ? AND freq_channel = ? AND split_label = 'full' AND start_time = ? AND stop_time = ? AND obslist = ?"
+            cur.execute(query_stmt, (platform,band,start_time,stop_time,obslist,))
+        else:
+            query_stmt = f"SELECT * FROM {interval} WHERE telescope = ? AND freq_channel = ? AND split_label = ? AND start_time = ? AND stop_time = ? AND obslist = ?"
+            cur.execute(query_stmt, (platform,band,split_label,start_time,stop_time,obslist,))
         rows = cur.fetchall()
         conn.close()
         if len(rows) > 0:
@@ -227,7 +257,7 @@ def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
     
     mapmaker = CoaddMapmaker(data, shape, wcs, geom_file_path, 
                              wmap_coadd, weights_coadd, hits_coadd, logger=logger)
-    
+
     return mapmaker
     
 def write_coadd_map(mapmaker, output_root, output_db, band, platform, split_label, 
@@ -258,7 +288,7 @@ def make_coadd_map(atomic_db, output_root, output_db, band, platform, split_labe
     platform : str
         Telescope platform.
     split_label : str
-        Split label from atomic map files.
+        Split label from atomic map files. Can be split1+split2 for a full coadd
     start_time : dt.datetime
         Start time for querying atomic maps.
     stop_time : dt.datetime

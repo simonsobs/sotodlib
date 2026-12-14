@@ -39,8 +39,9 @@ class CoaddAtomicConfig:
     bands : List[str]
         List of bands to coadd, where '+' combines both bands.
         Choices: ["f090", "f150", "f090+f150"]
-    split_label : str
-        Split label from atomic map files.
+    split_labels : str
+        Split labels from atomic map files. Can be "split1+split2" which
+        will be combined into "full".
     geom_file_prefix : str
         Prefix path to geometry file, omitting the band.
     unit : str
@@ -63,7 +64,7 @@ class CoaddAtomicConfig:
         atomic_db: str = None,
         output_db: str = None,
         bands: List[str] = ["f090", "f150", "f090+f150"],
-        split_label: str = "full",
+        split_labels: List[str] = ["full"],
         geom_file_prefix: str = None,
         unit: str = 'K',
         overwrite: bool = False,
@@ -75,7 +76,7 @@ class CoaddAtomicConfig:
         self.atomic_db = atomic_db
         self.output_db = output_db
         self.bands = bands
-        self.split_label = split_label
+        self.split_labels = split_labels
         self.geom_file_prefix = geom_file_prefix
         self.unit = unit
         self.overwrite = overwrite
@@ -145,19 +146,20 @@ def main(config_file: str, verbosity: int) -> None:
         logger.info(f"Coadding interval {time_str}")
 
         for band in cfg.bands:
-            logger.info(f'Coadding band {band}')
-            try:
-                success, err = mapmaking.make_coadd_map(cfg.atomic_db, cfg.output_root,
-                                                   cfg.output_db, band, cfg.platform, 
-                                                   cfg.split_label, start_time, stop_time, 
-                                                   cfg.interval, cfg.geom_file_prefix, 
-                                                   overwrite=cfg.overwrite, unit=cfg.unit, 
-                                                   logger=logger, plot=cfg.plot)
-                if not success:
-                    logger.warning(err)
-            except Exception as e:
-                tb = ''.join(traceback.format_tb(e.__traceback__))
-                logger.error(f"Failed to coadd map for {time_str}, {band}: {tb} {e}")
+            for split_label in cfg.split_labels:
+                logger.info(f'Coadding band {band} and split label {split_label}')
+                try:
+                    success, err = mapmaking.make_coadd_map(cfg.atomic_db, cfg.output_root,
+                                                       cfg.output_db, band, cfg.platform, 
+                                                       split_label, start_time, stop_time, 
+                                                       cfg.interval, cfg.geom_file_prefix, 
+                                                       overwrite=cfg.overwrite, unit=cfg.unit, 
+                                                       logger=logger, plot=cfg.plot)
+                    if not success:
+                        logger.warning(err)
+                except Exception as e:
+                    tb = ''.join(traceback.format_tb(e.__traceback__))
+                    logger.error(f"Failed to coadd map for {time_str}, {band}: {tb} {e}")
     return True
 
 def init_output_db(output_db, interval):
