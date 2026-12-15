@@ -334,7 +334,6 @@ def _main(
     update_obs_corresp: Optional[bool] = True,
     update_obs_scope: Optional[str] = 'all',
     strip: Optional[bool] = True,
-    save_daily: Optional[bool] = True,
 ):
     """Main function for making stimulator calibration metadata.
 
@@ -384,8 +383,6 @@ def _main(
           calibration already registered in the ManifestDb.
     strip: bool (default True)
         If True, remove large intermediate data (coadd_data and the weights of fit_coadd) in hdf5 files.
-    save_daily: bool (default True)
-        If True, save the first stimulator observation of each day (UTC) for each tube.
     """
     logger = init_logger(__name__, 'make_stm_cal: ', verbosity=verbosity)
     errlog = os.path.join(output_dir, 'errlog.txt')
@@ -438,20 +435,6 @@ def _main(
     for key, db in dbs.items():
         available = load_stimulator_cal(db)
         latest_stm_times[key] = _get_latest_stm_times(available, stm_rows_all)
-
-    daily_ids = set()
-    if save_daily:
-        daily_dbs = _open_stm_manifest_dbs(output_dir, logger, prefix='stm_cal_daily')
-
-        # First stimulator obs of each day (UTC) for each tube.
-        daily_ids = set()
-        seen = set()
-        for row in stm_rows_all:
-            key = (row['tube_slot'], int(row['start_time'] // 86400))
-            if key not in seen:
-                seen.add(key)
-                daily_ids.add(row['obs_id'])
-
 
     jclass = 'stm_cal'
     jdb_path = os.path.join(output_dir, 'jobdb.sqlite')
@@ -508,12 +491,6 @@ def _main(
             if stm_cal is not None:
                 try:
                     logger.info(f'Saving {oid}...')
-                    if save_daily and oid in daily_ids:
-                        daily_name = _get_stm_h5_name(oid, h5_unix_digits, prefix='stm_cal_daily')
-                        stm_cal.save(os.path.join(output_dir, daily_name),
-                                     overwrite=overwrite, compression='gzip', group=oid)
-                        for detset in detsets:
-                            _publish_self(daily_dbs, oid, obs_type, stm_cal, detset, overwrite, h5_unix_digits, prefix='stm_cal_daily')
 
                     if strip:
                         _strip_stm_cal(stm_cal)
