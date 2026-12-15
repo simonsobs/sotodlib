@@ -178,6 +178,11 @@ and databases.
 
 .. autofunction:: sotodlib.preprocess.preprocess_util.cleanup_obs
 
+.. autoclass:: sotodlib.preprocess.archive.PreprocessArchive
+   :members:
+
+.. autofunction:: sotodlib.preprocess.archive.save_to_archive
+
 .. autofunction:: sotodlib.preprocess.preprocess_util.cleanup_mandb
 
 .. autofunction:: sotodlib.preprocess.preprocess_util.get_pcfg_check_aman

@@ -1210,8 +1210,6 @@ def get_preproc_group_out_dict(obs_id, configs, dets, context=None, subdir='temp
 
     if type(configs) == str:
         configs = yaml.safe_load(open(configs, "r"))
-    if context is None:
-        context = core.Context(configs["context_file"])
 
     cur_groups = [list(np.fromiter(dets.values(), dtype='<U32'))]
     group_by = np.atleast_1d(configs['subobs'].get('use', 'detset'))
@@ -1239,6 +1237,19 @@ def get_preproc_group_out_dict(obs_id, configs, dets, context=None, subdir='temp
     outputs['db_data'] = db_data
 
     return outputs
+
+
+def _save_group(aman, out_dict, compression, encodings):
+    """Save a per-group file. It only gets its final name when complete, so that a
+    file left by an interrupted run can be trusted.
+    """
+    temp_file = out_dict['temp_file']
+    partial_file = temp_file + '.tmp'
+    if os.path.exists(partial_file):
+        os.remove(partial_file)
+    aman.save(partial_file, out_dict['db_data']['dataset'],
+              compression=compression, encodings=encodings)
+    os.replace(partial_file, temp_file)
 
 
 def save_group_and_cleanup(obs_id, configs, context=None, subdir='temp',
@@ -1586,11 +1597,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             encodings = {}
             if compress is not None:
                 _get_aman_encodings(encodings, proc_aman)
-            proc_aman.save(out_dict_init['temp_file'],
-                           out_dict_init['db_data']['dataset'],
-                           compression=compress,
-                           encodings=encodings,
-                           overwrite=overwrite)
+            _save_group(proc_aman, out_dict_init, compress, encodings)
             if save_archive:
                 logger.info(f"Adding result to init db for {obs_id}: {group}")
                 cleanup_mandb(out_dict_init, (obs_id, group), (None, None, None),
@@ -1655,11 +1662,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             encodings = {}
             if compress is not None:
                 _get_aman_encodings(encodings, proc_aman)
-            proc_aman.save(out_dict_proc['temp_file'],
-                           out_dict_proc['db_data']['dataset'],
-                           compression=compress,
-                           encodings=encodings,
-                           overwrite=overwrite)
+            _save_group(proc_aman, out_dict_proc, compress, encodings)
             if save_archive:
                 logger.info(f"Adding result to proc db for {obs_id}: {group}")
                 cleanup_mandb(out_dict_proc, (obs_id, group), (None, None, None),
