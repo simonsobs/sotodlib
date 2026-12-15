@@ -128,7 +128,10 @@ def summarize_preprocess_errors(obs_errors, run_list, raise_error=False):
     n_groups_fail = 0
 
     for out_meta in obs_errors.values():
-        n_failed = sum(entry["error"] is not None for entry in out_meta)
+        n_failed = sum(
+            entry["error"] not in (None, PreprocessErrors.LoadSuccess)
+            for entry in out_meta
+        )
 
         n_groups_fail += n_failed
         if out_meta and n_failed == len(out_meta):
