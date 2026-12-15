@@ -4,6 +4,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import Future, as_completed
 from unittest import mock
 
 from sotodlib import core
@@ -11,6 +12,8 @@ from sotodlib.core.metadata import ManifestDb
 from sotodlib.preprocess import preprocess_util as pp_util
 from sotodlib.preprocess.archive import (
     PreprocessArchive, save_to_archive)
+from sotodlib.site_pipeline import multilayer_preprocess_tod, preprocess_tod
+from sotodlib.site_pipeline.jobdb import JobManager
 
 from ._helpers import mpi_multi
 
@@ -179,6 +182,138 @@ class TestPreprocessArchive(ArchiveTestCase):
         for _ in range(2):  # the second time, the per-group file is gone
             save_to_archive(self.configs, GROUP_BY, [result])
             self.assertEqual(len(self.read()), 1)
+
+    def test_cleanup_mandb(self):
+        ok = (None, None, None)
+        for value, overwrite, expected in [(1, False, 1), (2, False, 1), (3, True, 3)]:
+            out = self.make_result('obs0', value=value)
+            pp_util.cleanup_mandb(out, ('obs0', GROUPS[0]), ok, self.configs,
+                                  overwrite=overwrite)
+            self.assertEqual(self.read(), {('obs0', *GROUPS[0]): expected})
+        pp_util.cleanup_mandb(None, ('obs1', GROUPS[0]), ('some_error', 'msg', 'tb'),
+                              self.configs)
+        with open(os.path.join(self.dir, 'init', 'errlog.txt')) as f:
+            self.assertIn('some_error', f.read())
+
+
+class FakeExecutor:
+    """Run everything in place, with ``work`` standing for the pipeline."""
+    def __init__(self, work):
+        self.work = work
+        self.submitted = []
+
+    def submit(self, func, *args, **kwargs):
+        future = Future()
+        if func is pp_util.get_groups:
+            future.set_result((GROUP_BY, [list(g) for g in GROUPS],
+                               (None, None, None)))
+        else:
+            self.submitted.append((kwargs['obs_id'], *kwargs['group']))
+            future.set_result(self.work(**kwargs))
+        return future
+
+
+@unittest.skipIf(mpi_multi(), "Running with multiple MPI processes")
+class TestPreprocessScripts(ArchiveTestCase):
+    def setUp(self):
+        super().setUp()
+        self.jobdb = os.path.join(self.dir, 'jobs.sqlite')
+        self.value = 1
+        self.failing = set()
+
+    def run_main(self, module, obs_ids=(), **kwargs):
+        executor = FakeExecutor(self.work_init if module is preprocess_tod
+                                else self.work_multilayer)
+        with mock.patch.object(pp_util, 'get_preprocess_context',
+                               lambda configs: (configs, None)), \
+             mock.patch.object(module, 'get_obslist',
+                               return_value=[{'obs_id': o} for o in obs_ids]):
+            module._main(executor, lambda fs: as_completed(list(fs)),
+                         pb_path=self.dir, **kwargs)
+        return sorted(executor.submitted)
+
+    def work_init(self, obs_id, group, configs, group_done, **kwargs):
+        self.assertIs(group_done, False)
+        if (obs_id, *group) in self.failing:
+            return None, ('some_error', None, None)
+        return (self.make_result(obs_id, group, self.value, configs),
+                (None, None, None))
+
+    def work_multilayer(self, obs_id, group, configs_init, configs_proc,
+                        init_group_done, proc_group_done, **kwargs):
+        self.assertIs(proc_group_done, False)
+        init = None
+        if not init_group_done:
+            init = self.make_result(obs_id, group, self.value, configs_init)
+        if (obs_id, *group) in self.failing:
+            return init, None, ('some_error', None, None)
+        proc = self.make_result(obs_id, group, self.value, configs_proc, 'temp_proc')
+        return init, proc, (None, None, None)
+
+    def states(self, jclass):
+        return {(j.tags['obs:obs_id'], *(j.tags[f'dets:{g}'] for g in GROUP_BY)):
+                j.jstate.value for j in JobManager(sqlite_file=self.jobdb).get_jobs(jclass)}
+
+    def all_groups(self, *obs_ids):
+        return [(o, *g) for o in obs_ids for g in GROUPS]
+
+    def test_init(self):
+        configs = self.get_configs('init', jobdb=self.jobdb)
+        self.failing = {('obs1', *GROUPS[1])}
+        run = lambda *a, **k: self.run_main(preprocess_tod, *a, configs=configs, **k)
+        self.assertEqual(run(['obs0', 'obs1']), self.all_groups('obs0', 'obs1'))
+        done = self.all_groups('obs0', 'obs1')[:3]
+        self.assertEqual(sorted(self.read()), done)
+        self.assertEqual(self.states('init'),
+                         {**{g: 'done' for g in done}, ('obs1', *GROUPS[1]): 'failed'})
+        # only the new observation is run, not the failed group
+        self.assertEqual(run(['obs0', 'obs1', 'obs2']), self.all_groups('obs2'))
+        self.value = 2
+        self.assertEqual(run(['obs0'], overwrite=True), self.all_groups('obs0'))
+        self.assertEqual([self.read()[g] for g in self.all_groups('obs0', 'obs2')],
+                         [2, 2, 1, 1])
+
+    def test_multilayer(self):
+        init = self.get_configs('init', jobdb=self.jobdb)
+        proc = self.get_configs('proc', jobdb=self.jobdb)
+        self.failing = {('obs1', *GROUPS[1])}
+        run = lambda *a, **k: self.run_main(multilayer_preprocess_tod, *a,
+                                            configs_init=init, configs_proc=proc, **k)
+        everything = self.all_groups('obs0', 'obs1')
+        self.assertEqual(run(['obs0', 'obs1']), everything)
+        self.assertEqual(sorted(self.read(init)), everything)
+        self.assertEqual(sorted(self.read(proc)), everything[:3])
+        self.assertEqual(self.states('proc')[everything[3]], 'failed')
+        # without a jobdb the failed group is run again, from the existing init
+        self.failing = set()
+        init.pop('jobdb'), proc.pop('jobdb')
+        self.assertEqual(run(['obs0', 'obs1']), [everything[3]])
+        self.assertEqual(sorted(self.read(proc)), everything)
+
+    def test_resume_after_kill(self):
+        """Finished groups are not computed again, published or not."""
+        init = self.get_configs('init', jobdb=self.jobdb)
+        proc = self.get_configs('proc', jobdb=self.jobdb)
+        single = dict(module=preprocess_tod, configs=init)
+        multi = dict(module=multilayer_preprocess_tod, configs_init=init,
+                     configs_proc=proc)
+        for jclass, kwargs, n_layers in (('init', single, 1), ('proc', multi, 2)):
+            with self.subTest(jclass):
+                obs_id = f'obs_{jclass}'
+                groups = self.all_groups(obs_id)
+                with mock.patch.object(PreprocessArchive, 'publish',
+                                       side_effect=[True] * n_layers + [Killed] * 2), \
+                     mock.patch.object(PreprocessArchive, '__exit__',
+                                       lambda self, *a: None):
+                    with self.assertRaises(Killed):
+                        self.run_main(obs_ids=[obs_id], **kwargs)
+                self.assertEqual(self.states(jclass)[groups[0]], 'open')
+                self.assertEqual(
+                    self.run_main(run_from_jobdb=True, **kwargs), [])
+                self.assertEqual(
+                    [g for g in sorted(self.read(kwargs.get('configs', proc)))
+                     if g[0] == obs_id], groups)
+                self.assertEqual({self.states(jclass)[g] for g in groups}, {'done'})
 
 
 if __name__ == '__main__':
