@@ -14,18 +14,13 @@ import fnmatch
 import hashlib
 
 import sqlalchemy as db
-try:
-    from sqlalchemy.orm import declarative_base
-except ImportError:
-    # Deprecated since SQLAlchemy 2.0, keep for backwards compatibility
-    from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, relationship
+from sqlalchemy.orm import DeclarativeBase, sessionmaker, relationship
 from typing import Union, List, Optional, Dict, Any
 import so3g
 from spt3g import core as spt3g_core
 from tqdm.auto import tqdm
 
-Base = declarative_base()
+
 Session = sessionmaker()
 
 log = logging.getLogger(__name__)
@@ -110,7 +105,7 @@ class HkConfig:
             return cls.from_dict(yaml.safe_load(f))
 
 
-class HkFile(Base):
+class HkFile(DeclarativeBase):
     """
     Database entry for a hk file.
 
@@ -139,7 +134,7 @@ class HkFile(Base):
     index_status = db.Column(db.String)
 
 
-class HkFrame(Base):
+class HkFrame(DeclarativeBase):
     """
     Database entry for an hk frame.
 
@@ -191,7 +186,7 @@ class HkDb:
         self.engine = db.create_engine(cfg.db_url, echo=cfg.echo_db)
         Session.configure(bind=self.engine)
         self.Session = sessionmaker(bind=self.engine)
-        Base.metadata.create_all(self.engine)
+        DeclarativeBase.metadata.create_all(self.engine)
 
 
 def update_file_index(hkcfg: HkConfig, session=None, subdirs=None,
