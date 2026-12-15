@@ -74,13 +74,14 @@ def run(
             if hkdata is None:
                 hkdata = get_hk(hkdb_cfg, aman=tod)
 
-            valid_gain, valid_timeconstant = preprocessing(tod, hkdata)
+            valid_gain, valid_timeconstant = preprocessing(
+                tod, hkdata, **stm_config_dict.get('preprocessing', {}))
 
             if valid_gain:
                 calc_gain(tod)
 
             if valid_timeconstant:
-                calc_timeconstant(tod, idxs=None)
+                calc_timeconstant(tod, idxs=None, **stm_config_dict.get('calc_timeconstant', {}))
 
             if stm_cal is None:
                 stm_cal = tod.stm_cal
