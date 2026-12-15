@@ -21,6 +21,9 @@ from spt3g import core as spt3g_core
 from tqdm.auto import tqdm
 
 
+class _Base(DeclarativeBase):
+    pass
+
 Session = sessionmaker()
 
 log = logging.getLogger(__name__)
@@ -105,7 +108,7 @@ class HkConfig:
             return cls.from_dict(yaml.safe_load(f))
 
 
-class HkFile(DeclarativeBase):
+class HkFile(_Base):
     """
     Database entry for a hk file.
 
@@ -134,7 +137,7 @@ class HkFile(DeclarativeBase):
     index_status = db.Column(db.String)
 
 
-class HkFrame(DeclarativeBase):
+class HkFrame(_Base):
     """
     Database entry for an hk frame.
 
@@ -186,7 +189,7 @@ class HkDb:
         self.engine = db.create_engine(cfg.db_url, echo=cfg.echo_db)
         Session.configure(bind=self.engine)
         self.Session = sessionmaker(bind=self.engine)
-        DeclarativeBase.metadata.create_all(self.engine)
+        _Base.metadata.create_all(self.engine)
 
 
 def update_file_index(hkcfg: HkConfig, session=None, subdirs=None,
