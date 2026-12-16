@@ -1,17 +1,20 @@
 """Test writing of preprocessing archives, in particular after failures."""
 
+import multiprocessing
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
-from concurrent.futures import Future, as_completed
+from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from unittest import mock
 
 from sotodlib import core
 from sotodlib.core.metadata import ManifestDb
 from sotodlib.preprocess import preprocess_util as pp_util
 from sotodlib.preprocess.archive import (
-    PreprocessArchive, save_to_archive)
+    BatchPublisher, PreprocessArchive, _write_archive_files,
+    publish_recovered, save_to_archive)
 from sotodlib.site_pipeline import multilayer_preprocess_tod, preprocess_tod
 from sotodlib.site_pipeline.jobdb import JobManager
 
@@ -196,8 +199,184 @@ class TestPreprocessArchive(ArchiveTestCase):
             self.assertIn('some_error', f.read())
 
 
+def _sleep(duration):
+    time.sleep(duration)
+
+
+class LazyExecutor:
+    """Run a task when ``step`` is called, in the order of submission."""
+    _max_workers = 1
+
+    def __init__(self):
+        self.queue = []
+        self.log = []
+
+    def submit(self, func, *args):
+        future = Future()
+        self.queue.append((future, func, args))
+        return future
+
+    def step(self):
+        future, func, args = self.queue.pop(0)
+        if not future.set_running_or_notify_cancel():
+            return
+        self.log.append(func.__name__)
+        try:
+            future.set_result(func(*args))
+        except Exception as e:
+            future.set_exception(e)
+
+    def wait(self, futures, return_when=None):
+        """Stands for ``concurrent.futures.wait``."""
+        while not any(f.done() for f in futures):
+            self.step()
+        return {f for f in futures if f.done()}, set()
+
+
+@unittest.skipIf(mpi_multi(), "Running with multiple MPI processes")
+class TestBatchPublisher(ArchiveTestCase):
+    def setUp(self):
+        super().setUp()
+        self.configs_proc = self.get_configs('proc')
+        self.published = []
+        self.executor = LazyExecutor()
+        patch = mock.patch('sotodlib.preprocess.archive.wait', self.executor.wait)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_all(self, n, on_item=lambda i: None, n_layers=1):
+        """Publish n results per layer, in batches of two."""
+        with PreprocessArchive(self.configs_proc, GROUP_BY, 'temp_proc') as proc, \
+             PreprocessArchive(self.configs, GROUP_BY) as init:
+            publisher = BatchPublisher(self.executor, [init, proc][:n_layers], 2,
+                                       self.published.extend)
+            for i, future in publisher.run(
+                    range(n), lambda i: self.executor.submit(_sleep, 0)):
+                future.result()
+                on_item(i)
+                out_dicts = [self.make_result(f'obs{i}', value=i)]
+                if n_layers == 2:
+                    out_dicts.append(self.make_result(
+                        f'obs{i}', value=i, configs=self.configs_proc,
+                        subdir='temp_proc'))
+                publisher.add(out_dicts, i)
+            publisher.flush()
+
+    def check(self, n, *configs):
+        expected = {(f'obs{i}', *GROUPS[0]): i for i in range(n)}
+        for c in configs or [self.configs]:
+            self.assertEqual(self.read(c), expected)
+        self.assertEqual(sorted(self.published), list(range(n)))
+        self.assertEqual(self.files(subdir='temp'), [])
+        self.assertFalse([f for f in self.files() if f.endswith('.tmp')])
+
+    def test_packing_is_not_queued_last(self):
+        self.run_all(9)
+        self.check(9)
+        self.assertEqual(len(self.files()), 5)
+        first = self.executor.log.index('_write_archive_files')
+        self.assertLessEqual(first, 4)  # two tasks, and at most two in the queue
+
+    def test_failed_packing_is_retried(self):
+        done = []
+
+        def write(files):
+            done.append(files)
+            if len(done) == 1:
+                raise OSError('disk')
+            _write_archive_files(files)
+        with mock.patch('sotodlib.preprocess.archive._write_archive_files', write):
+            self.run_all(7)
+        self.check(7)
+
+    def test_failed_index_write(self):
+        """The next batch must not publish the rows of the failed one."""
+        to_file = ManifestDb.to_file
+        calls = []
+
+        def flaky(db, filename):
+            calls.append(filename)
+            if len(calls) == 1:
+                raise OSError('disk')
+            to_file(db, filename)
+            for row in db.inspect():
+                path = os.path.join(os.path.dirname(filename), row['filename'])
+                self.assertTrue(os.path.exists(path), path)
+                core.AxisManager.load(path, row['dataset'])
+        with mock.patch.object(ManifestDb, 'to_file', flaky):
+            with PreprocessArchive(self.configs, GROUP_BY) as archive:
+                publisher = BatchPublisher(self.executor, [archive], 2,
+                                           self.published.extend)
+                for i in range(4):  # two batches are packed at the same time
+                    publisher.add([self.make_result(f'obs{i}', value=i)], i)
+                self.assertEqual(len(publisher.packing), 2)
+                self.assertEqual(list(publisher.run([], None)), [])
+                self.assertEqual(sorted(i[0] for i in self.read()), ['obs2', 'obs3'])
+                publisher.flush()
+        self.check(4)
+
+    def test_proc_fails_after_init(self):
+        publish_file = PreprocessArchive.publish_file
+        failed = []
+
+        def flaky(archive, *args):
+            if archive.subdir == 'temp_proc' and not failed:
+                failed.append(len(self.read()))
+                raise OSError('disk')
+            publish_file(archive, *args)
+        with mock.patch.object(PreprocessArchive, 'publish_file', flaky):
+            self.run_all(6, n_layers=2)
+        self.assertEqual(failed, [2])  # init was already visible
+        self.check(6, self.configs, self.configs_proc)
+        self.assertEqual(self.files('proc', 'temp_proc'), [])
+
+    def test_stop_early(self):
+        """Batches being packed are left for the next run."""
+        with PreprocessArchive(self.configs, GROUP_BY) as archive:
+            publisher = BatchPublisher(self.executor, [archive], 2,
+                                       self.published.extend)
+            for i in range(3):
+                publisher.add([self.make_result(f'obs{i}', value=i)], i)
+            publisher.flush()
+        self.assertEqual(self.published, [2])
+        self.assertEqual(len(self.files(subdir='temp')), 2)
+        # a worker of the dead run was still writing
+        open(os.path.join(self.dir, 'init', f'archive_{"0" * 32}.h5.tmp'), 'w').close()
+        with PreprocessArchive(self.configs, GROUP_BY) as archive:
+            for i in range(2):
+                self.assertTrue(archive.recover(f'obs{i}', GROUPS[0]))
+            publish_recovered(self.executor, [archive], 2)
+        self.published += [0, 1]
+        self.check(3)
+
+
+@unittest.skipIf(mpi_multi(), "Running with multiple MPI processes")
+class TestBatchPublisherProcesses(ArchiveTestCase):
+    def test_process_pool(self):
+        context = multiprocessing.get_context('spawn')  # as in get_exec_env
+        with ProcessPoolExecutor(2, mp_context=context) as executor, \
+             PreprocessArchive(self.configs, GROUP_BY) as archive:
+            for i in range(20, 25):
+                self.make_result(f'obs{i}', value=i)
+            archive._leftovers = set(self.files(subdir='temp'))
+            for i in range(20, 25):
+                self.assertTrue(archive.recover(f'obs{i}', GROUPS[0]))
+            publish_recovered(executor, [archive], 2)
+            self.assertEqual(len(self.read()), 5)
+            publisher = BatchPublisher(executor, [archive], 3)
+            for i, future in publisher.run(
+                    range(20), lambda i: executor.submit(_sleep, 0.01)):
+                future.result()
+                publisher.add([self.make_result(f'obs{i}', value=i)])
+            publisher.flush()
+        self.assertEqual(self.read(), {(f'obs{i}', *GROUPS[0]): i for i in range(25)})
+        self.assertEqual(self.files(subdir='temp'), [])
+
+
 class FakeExecutor:
     """Run everything in place, with ``work`` standing for the pipeline."""
+    _max_workers = 2
+
     def __init__(self, work):
         self.work = work
         self.submitted = []
@@ -207,6 +386,8 @@ class FakeExecutor:
         if func is pp_util.get_groups:
             future.set_result((GROUP_BY, [list(g) for g in GROUPS],
                                (None, None, None)))
+        elif func is _write_archive_files:
+            future.set_result(func(*args))
         else:
             self.submitted.append((kwargs['obs_id'], *kwargs['group']))
             future.set_result(self.work(**kwargs))
@@ -297,12 +478,12 @@ class TestPreprocessScripts(ArchiveTestCase):
         single = dict(module=preprocess_tod, configs=init)
         multi = dict(module=multilayer_preprocess_tod, configs_init=init,
                      configs_proc=proc)
-        for jclass, kwargs, n_layers in (('init', single, 1), ('proc', multi, 2)):
+        for jclass, kwargs in (('init', single), ('proc', multi)):
             with self.subTest(jclass):
                 obs_id = f'obs_{jclass}'
                 groups = self.all_groups(obs_id)
-                with mock.patch.object(PreprocessArchive, 'publish',
-                                       side_effect=[True] * n_layers + [Killed] * 2), \
+                with mock.patch('sotodlib.preprocess.archive.write_archive_file',
+                                side_effect=Killed), \
                      mock.patch.object(PreprocessArchive, '__exit__',
                                        lambda self, *a: None):
                     with self.assertRaises(Killed):
