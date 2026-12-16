@@ -1538,7 +1538,8 @@ def log_preprocess_error(errors, out_meta, configs):
 def cleanup_mandb(out_dict, out_meta, errors, configs, logger=None, overwrite=False):
     """Save the output of a single ``preproc_or_load_group`` call, or log its error.
 
-    This opens the archive for each call. To save many results use
+    This opens the archive for each call, and raises ``ArchiveBusyError`` if another
+    process is writing to it. To save many results use
     ``sotodlib.preprocess.archive.PreprocessArchive``.
 
     Arguments

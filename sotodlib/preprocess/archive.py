@@ -1,7 +1,9 @@
 """Writing of preprocessing archives: an index (ManifestDb) and its HDF5 files."""
 
+import fcntl
 import os
 import re
+import socket
 import uuid
 from concurrent.futures import FIRST_COMPLETED, wait
 from itertools import islice
@@ -13,6 +15,10 @@ from sotodlib.core.metadata import ManifestDb
 from . import preprocess_util as pp_util
 
 DEFAULT_BATCH_SIZE = 50
+
+
+class ArchiveBusyError(RuntimeError):
+    """Another process is writing to the archive."""
 
 
 def write_archive_file(temp_files, dest):
@@ -47,10 +53,8 @@ class PreprocessArchive:
     read at any time. Per-group files are deleted last: if the run dies, the next
     one picks them up with ``recover``.
 
-    Use as a context manager. Leaving publishes what is still pending.
-
-    Only one process may write to an archive at a time. This is not checked:
-    concurrent writers can lose or overwrite each other's results.
+    Use as a context manager. Entering takes a lock on the archive, which is also
+    released if the process is killed. Leaving publishes what is still pending.
 
     Arguments
     ----------
@@ -78,20 +82,25 @@ class PreprocessArchive:
     def __enter__(self):
         os.makedirs(os.path.dirname(self.index), exist_ok=True)
         os.makedirs(self.policy_file.parent, exist_ok=True)
-        # Opening the file creates it if needed, and makes sqlite roll back a
-        # transaction interrupted by a crash.
-        pp_util.get_preprocess_db(self.configs, self.group_by,
-                                  self.logger).conn.close()
-        self.db = ManifestDb.from_file(self.index)
-        # Files that a killed run was still writing
-        name = re.compile(re.escape(self.policy_file.stem)
-                          + r'_[0-9a-f]{32}\.h5\.tmp')
-        for path in list(self.policy_file.parent.iterdir()):
-            if name.fullmatch(path.name):
-                path.unlink()
-        temp_dir = self.policy_file.parent / self.subdir
-        self._leftovers = (set(os.listdir(temp_dir))
-                           if temp_dir.is_dir() else set())
+        self._lock()
+        try:
+            # Opening the file creates it if needed, and makes sqlite roll back a
+            # transaction interrupted by a crash.
+            pp_util.get_preprocess_db(self.configs, self.group_by,
+                                      self.logger).conn.close()
+            self.db = ManifestDb.from_file(self.index)
+            # Files that a killed run was still writing
+            name = re.compile(re.escape(self.policy_file.stem)
+                              + r'_[0-9a-f]{32}\.h5\.tmp')
+            for path in list(self.policy_file.parent.iterdir()):
+                if name.fullmatch(path.name):
+                    path.unlink()
+            temp_dir = self.policy_file.parent / self.subdir
+            self._leftovers = (set(os.listdir(temp_dir))
+                               if temp_dir.is_dir() else set())
+        except BaseException:
+            self._lock_file.close()
+            raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -99,6 +108,30 @@ class PreprocessArchive:
             self.publish(raise_error=True)
         finally:
             self.db.conn.close()
+            self._lock_file.close()
+
+    def _lock(self):
+        # The file is left in place: deleting it would let two processes hold
+        # locks on different files with the same name.
+        path = self.index + '.lock'
+        self._lock_file = open(path, 'a+')
+        try:
+            fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._lock_file.seek(0)
+            owner = self._lock_file.read().strip()
+            self._lock_file.close()
+            raise ArchiveBusyError(
+                f"{self.index} is being written by another process ({owner}). "
+                "Only one job can write to an archive at a time.") from None
+        except BaseException:
+            self._lock_file.close()
+            raise
+        self._lock_file.truncate(0)
+        self._lock_file.write(
+            f"host {socket.gethostname()}, pid {os.getpid()}, "
+            f"slurm job {os.getenv('SLURM_JOB_ID')}\n")
+        self._lock_file.flush()
 
     def has(self, obs_id, group):
         """Whether the group is in the index."""
@@ -334,9 +367,17 @@ def publish_recovered(executor, archives, batch_size):
 
 
 def save_to_archive(configs, group_by, out_dicts, subdir='temp', logger=None):
-    """Publish results outside of a preprocessing run, e.g. from a mapmaker."""
-    with PreprocessArchive(configs, group_by, subdir, logger) as archive:
-        for out_dict in out_dicts:
-            # another job may have recovered the file in the meantime
-            if os.path.exists(out_dict['temp_file']):
-                archive.add(out_dict)
+    """Publish results outside of a preprocessing run, e.g. from a mapmaker.
+
+    If the archive is busy, the per-group files are left in place and a later run
+    will recover them.
+    """
+    logger = logger or pp_util.init_logger("preprocess")
+    try:
+        with PreprocessArchive(configs, group_by, subdir, logger) as archive:
+            for out_dict in out_dicts:
+                # another job may have recovered the file in the meantime
+                if os.path.exists(out_dict['temp_file']):
+                    archive.add(out_dict)
+    except ArchiveBusyError as e:
+        logger.warning(f"{e} Leaving {len(out_dicts)} results in '{subdir}'.")

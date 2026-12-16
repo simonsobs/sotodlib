@@ -94,9 +94,9 @@ fields (e.g. detset, or ``["wafer_slot", "wafer.bandpass"]``), and
 - **Interrupted runs**: finished groups that were not published yet are kept in
   ``temp`` (or ``temp_proc``) next to the archive, and added by the next run that
   includes them.
-- **One writer**: only one job can write to an archive at a time, including mapmakers
-  that save missing groups. This is not checked, and concurrent writers can lose or
-  overwrite each other's results.
+- **One writer**: only one job can write to an archive at a time. A second one stops
+  with ``ArchiveBusyError``. The lock, ``<index>.lock``, is released when the job
+  ends, even if it is killed; the file itself stays and is harmless.
 
 Preprocessing job tracking (``jobdb``)
 ::::::::::::::::::::::::::::::::::::::

@@ -2,7 +2,10 @@
 
 import multiprocessing
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -13,7 +16,7 @@ from sotodlib import core
 from sotodlib.core.metadata import ManifestDb
 from sotodlib.preprocess import preprocess_util as pp_util
 from sotodlib.preprocess.archive import (
-    BatchPublisher, PreprocessArchive, _write_archive_files,
+    ArchiveBusyError, BatchPublisher, PreprocessArchive, _write_archive_files,
     publish_recovered, save_to_archive)
 from sotodlib.site_pipeline import multilayer_preprocess_tod, preprocess_tod
 from sotodlib.site_pipeline.jobdb import JobManager
@@ -146,6 +149,7 @@ class TestPreprocessArchive(ArchiveTestCase):
                 with mock.patch(target, side_effect=Killed):
                     with self.assertRaises(Killed):
                         archive.publish()
+                archive._lock_file.close()  # as the kernel does
 
                 with self.archive() as archive:
                     self.assertTrue(archive.recover(obs_id, GROUPS[0]))
@@ -180,11 +184,33 @@ class TestPreprocessArchive(ArchiveTestCase):
                 self.assertTrue(archive.publish())
                 self.assertEqual(len(self.read()), len(before) + 1)
 
-    def test_save_to_archive(self):
+    def test_single_writer(self):
         result = self.make_result('obs0')
-        for _ in range(2):  # the second time, the per-group file is gone
+        with self.archive():
+            with self.assertRaisesRegex(ArchiveBusyError, f'pid {os.getpid()}'):
+                self.archive().__enter__()
+            # leaves the file for another run
             save_to_archive(self.configs, GROUP_BY, [result])
-            self.assertEqual(len(self.read()), 1)
+            self.assertTrue(os.path.exists(result['temp_file']))
+        save_to_archive(self.configs, GROUP_BY, [result])
+        self.assertEqual(len(self.read()), 1)
+
+    def test_lock_released_when_killed(self):
+        with self.archive() as archive:
+            path = archive.index + '.lock'
+        code = ("import fcntl, sys, time; f = open(sys.argv[1], 'a+');"
+                "fcntl.flock(f, fcntl.LOCK_EX); print('ok', flush=True);"
+                "time.sleep(60)")
+        proc = subprocess.Popen([sys.executable, '-c', code, path],
+                                stdout=subprocess.PIPE)
+        self.addCleanup(proc.stdout.close)
+        proc.stdout.readline()
+        with self.assertRaises(ArchiveBusyError):
+            self.archive().__enter__()
+        proc.send_signal(signal.SIGKILL)
+        proc.wait()
+        with self.archive():
+            pass
 
     def test_cleanup_mandb(self):
         ok = (None, None, None)
@@ -485,7 +511,7 @@ class TestPreprocessScripts(ArchiveTestCase):
                 with mock.patch('sotodlib.preprocess.archive.write_archive_file',
                                 side_effect=Killed), \
                      mock.patch.object(PreprocessArchive, '__exit__',
-                                       lambda self, *a: None):
+                                       lambda self, *a: self._lock_file.close()):
                     with self.assertRaises(Killed):
                         self.run_main(obs_ids=[obs_id], **kwargs)
                 self.assertEqual(self.states(jclass)[groups[0]], 'open')
