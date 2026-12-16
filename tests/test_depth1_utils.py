@@ -37,12 +37,13 @@ def test_defaults_only_raises_without_required_fields():
 
 
 def test_defaults():
-    config = create_mapmaker_config(args={"area": "a", "context": "c"})
+    config = create_mapmaker_config(args={"area": "a", "context": "c", "preprocess_config": "b"})
     for key, value in DEPTH1MAPMAKER_DEFAULTS.items():
         assert key in config
         assert config[key] == value
     assert config["area"] == "a"
     assert config["context"] == "c"
+    assert config["preprocess_config"] == "b"
 
 
 def test_config_file(file_config, tmp_path):
