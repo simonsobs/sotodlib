@@ -4,6 +4,7 @@ import os
 import yaml
 import traceback
 import sqlite3
+import tempfile
 import datetime as dt
 from dateutil.relativedelta import relativedelta
 from typing import Literal, Union, Dict, Any, Optional, Tuple, List
@@ -172,10 +173,16 @@ def get_depth1_groups(atomic_db, context, platform, start_time, stop_time,
     conn.close()
     if len(ids) == 0:
         return [], []
-    query = "obs_id in (%s)" % ",".join(["'%s'" % i for i in ids])
-    # per_tube=True so the keys are (pid, tube, band); we only need the pid
-    obslists, obskeys, periods, obs_infos = mapmaking.build_obslists(
-        Context(context), query, mode='depth_1', per_tube=True, min_dur=min_dur)
+    # Pass the obs list as a file with one obs_id per line, which
+    # build_obslists accepts as query; an "obs_id in (...)" string would be
+    # too long for get_ids, which first tries to open the query as a file.
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+        f.write("\n".join(ids) + "\n")
+        f.flush()
+        # per_tube=True so the keys are (pid, tube, band); we only need the pid
+        obslists, obskeys, periods, obs_infos = mapmaking.build_obslists(
+            Context(context), f.name, mode='depth_1', per_tube=True,
+            min_dur=min_dur)
     groups = {}
     for key in obskeys:
         groups.setdefault(key[0], set()).update(o[0] for o in obslists[key])
