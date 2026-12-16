@@ -4,9 +4,9 @@ import sys
 from time import time
 
 import numpy as np
-from toast.pixels_io_healpix import read_healpix
 from mpi4py import MPI
 from pshmem import MPIShared
+from toast.pixels_io_healpix import read_healpix
 
 
 class MapCache:

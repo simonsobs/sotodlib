@@ -16,23 +16,23 @@ options.
 
 import argparse
 import os
-import re
 import pickle
+import re
 from time import time
 
 import healpy as hp
 import matplotlib.pyplot as plt
-from matplotlib.cbook import flatten
 import numpy as np
+from matplotlib.cbook import flatten
 from ruamel.yaml import YAML
-
-import toast
 from toast.mpi import MPI
 from toast.pixels_io_healpix import read_healpix
-from toast.utils import memreport
 from toast.traits import string_to_trait, trait_to_string
+from toast.utils import memreport
 
-from .so_fb_optimize_ga import WaferObservation, Individual, fit_noise_model
+import toast
+
+from .so_fb_optimize_ga import Individual, WaferObservation, fit_noise_model
 from .so_fb_optimize_mapcache import MapCache
 
 
@@ -68,97 +68,35 @@ def save_first_guess(comm, outdir, first_guess, all_paths):
             pickle.dump(first_guess, f)
 
 
-def list_paths(indir, indir_tf, band, config_pattern):
-    if comm is None or comm.rank == 0:
-        obs_pattern = f"{indir}/obs_*"
-        obsdirs = glob.glob(obs_pattern)
-        if len(obsdirs) == 0:
-            msg = f"No directories match pattern = {obs_pattern}"
-            raise RuntimeError(msg)
-        if config_pattern is None:
-            config_test = None
-        else:
-            config_test = re.compile(config_pattern)
-        all_obs = []
-        nobs = 0
-        nmap = 0
-        print(f"Finding all map paths")
-        all_paths = []
-        for obsdir in obsdirs:
-            obs = os.path.basename(obsdir)
-            for ws in range(7):
-                paths = []
-                map_pattern = f"{obsdir}/{band}/filterbin*_{ws}_noiseweighted_filtered_map.h5"
-                fnames = glob.glob(map_pattern)
-                if len(fnames) == 0:
-                    print(f"No observation maps match pattern = '{map_pattern}'")
-                    continue
-                for fname_map in sorted(fnames):
-                    # Assume that the configuration is identified by a
-                    # string of numbers following "filterbin" in the map
-                    # name
+def list_paths(indir, map_pattern, filter_prefix="HIERARCH FILTER"):
+    # My goal is to return the paths to and properties of the maps as keys/values in a dict. 
+    # The key is the map name
+    # This function opens the header of the file matching map_pattern to see 
+    # what parameters are in the folder, assuming they start with filter_prefix in there
+    nobs = 0
+    nmaps = 0
+    all_obs = []
+    all_paths_dict = dict()
 
-                    if config_test is not None:
-                        config = re.search(
-                            ".*filterbin([0-9]+)_.*.h5", fname_map
-                        ).groups()[0]
-                        if config_test.match(config) is None:
-                            continue
-                    # v39, ver=001
-                    """
-                    if config[0] != "1":
-                        # print(f"Warning: rejecting filter config = {config}")
-                        continue
-                    if config[2] != "0":
-                        # print(f"Warning: rejecting filter config = {config}")
-                        continue
-                    """
-                    # v39, ver=002
-                    """
-                    if config[0] != "0":
-                        # print(f"Warning: rejecting filter config = {config}")
-                        continue
-                    if config[2] != "0":
-                        # print(f"Warning: rejecting filter config = {config}")
-                        continue
-                    """
-                    # Temporarily reject certain configurations
-                    # ver=011 & 012
-                    """
-                    if config[0] != "1":
-                        print(f"Warning: rejecting filter config = {config}")
-                        continue
-                    if config[2] != "0":
-                        print(f"Warning: rejecting filter config = {config}")
-                        continue
-                    """
-
-                    paths.append(fname_map)
-                    # Separately record all paths for caching later
-                    fname_invcov = fname_map.replace(
-                        "_noiseweighted_filtered_map.h5", "_filtered_invcov.h5"
-                    )
-                    all_paths.append(fname_map)
-                    all_paths.append(fname_invcov)
-                    all_paths.append(fname_map.replace(indir, indir_tf))
-                    all_paths.append(fname_invcov.replace(indir, indir_tf))
-                if len(paths) != 0:
-                    all_obs.append(WaferObservation(obs, ws, band, paths))
+    """ Let's assume the directory structure is like this:
+    top directory/however many layers of filtering choices/obs_id-wafer/maps
+    """
+    for root, dirs, files in os.walk(indir):
+        for file in files:
+            if file.ends_with(f"{map_pattern}.h5"):
+                map_path = os.path.join(root,file)
+                _, header = read_healpix(map_path, h=True)
+                oid = header["OBS"]
+                filter_dict = {k.split(":")[1]: v for k, v in header.items() if k.startswith(filter_prefix)}
+                #I'm not super convinced by my choice of the map path as key
+                all_paths_dict[map_path] = {"obs_id-wafer": oid, "filter_choices": filter_dict}
+                nmaps+=1
+                if oid not in all_obs:
+                    all_obs.append[oid]
                     nobs += 1
-                    nmap += len(paths)
-        print(
-            f"Found a total of {nmap} maps in {nobs} wafer observations "
-            f"and {len(obsdirs)} sessions."
-        )
-    else:
-        all_paths = None
-        all_obs = None
-
-    if comm is not None:
-        all_paths = comm.bcast(all_paths)
-        all_obs = comm.bcast(all_obs)
-
-    return all_paths, all_obs
+    
+    print(f"Found a total of {nmaps} configs for {nobs} wafer observations ")
+    return all_paths_dict, all_obs
 
 
 
@@ -171,7 +109,7 @@ def main(opts=None, comm=None):
     if comm is not None:
         rank = comm.rank
 
-        parser = argparse.ArgumentParser(description="Find optimal filter configuration")
+    parser = argparse.ArgumentParser(description="Find optimal filter configuration")
     
     parser.add_argument(
         "--hybridize",
@@ -197,6 +135,18 @@ def main(opts=None, comm=None):
         "--sampling-mode",
         default="step",
         help="'step' or 'full'",
+    )
+
+    parser.add_argument(
+        "--map_pattern",
+        default="noiseweighted_filtered_map",
+        help="how the map files end, minus extension",
+    )
+
+    parser.add_argument(
+        "--incov_pattern",
+        default="filtered_incov",
+        help="how the inverse covariance files end, minus extension",
     )
 
     parser.add_argument(
@@ -349,19 +299,37 @@ def main(opts=None, comm=None):
     # Temporary fix ends
 
     if all_paths is None:
-        all_paths, all_obs = list_paths(args.indir, args.indir_tf, args.band, args.config_pattern)
+        all_paths, all_obs = list_paths(args.indir, args.map_pattern)
 
     mapcache.load()
     if not mapcache.loaded:
         if comm is None or comm.rank == 0:
             # Check that all listed maps exist
-            missing = ""
-            for path in all_paths:
-                if not os.path.isfile(path):
-                    missing += f"{path}\n"
-            if len(missing) != 0:
-                msg = f"ERROR: following maps are not available on disk:\n{missing}"
-                raise RuntimeError(missing)
+            missing_dirs = ""
+            missing_files = ""
+            for path, values in all_paths.items():
+                """
+                [OPTIONS FILTER HERE]
+                """
+                folder = "".join(path.split("/")[:-1])
+                if not os.path.isdir(folder):
+                    missing_dirs += f"{path}\n"
+                if not os.path.isdir(folder.replace(args.indir, args.indir_tf)):
+                    missing_dirs += f"{folder.replace(args.indir, args.indir_tf)}\n"
+                for fname in (path, 
+                              path.replace(args.map_pattern, args.incov_pattern), 
+                              path.replace(args.indir, args.indir_tf),
+                              path.replace(args.indir, args.indir_tf).replace(args.map_pattern, args.incov_pattern)):
+                    
+                    if not os.path.isfile(fname):
+                        missing_files += f"{fname}\n"
+
+            if len(missing_dirs) != 0:
+                msg = f"ERROR: following folders are not available on disk:\n{missing_dirs}"
+                raise RuntimeError(msg)
+            if len(missing_files) != 0:
+                msg = f"ERROR: following files could not be found on disk:\n{missing_files}"
+                raise RuntimeError(msg)
         if comm is not None:
             comm.Barrier()
         mapcache.load_maps(all_paths)
@@ -373,7 +341,7 @@ def main(opts=None, comm=None):
     mem = memreport(msg="(whole node)", comm=comm, silent=True)
     if rank == 0:
         print(f"After loading map cache:  {mem}")
-
+    return
     if first is None:
         first = generate_first_guess(
             comm,
