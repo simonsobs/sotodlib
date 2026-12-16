@@ -30,6 +30,13 @@ def eplot(mapdata, fname_prefix, **kwargs):
     plots = enplot.get_plots(mapdata, **kwargs)
     enplot.write(fname_prefix, plots)
 
+def get_time_str(start_time, stop_time, interval):
+    """Time string used in output file names. Depth-1 maps use ctimes since
+    there can be several of them within a single day."""
+    if interval == 'depth-1':
+        return f"{int(start_time.timestamp()):010d}_{int(stop_time.timestamp()):010d}"
+    return f"{start_time:%Y%m%d}_{stop_time:%Y%m%d}"
+
 class CoaddMapmaker:
     """
     Class to initialize, create, and write coadded atomic maps
@@ -100,7 +107,7 @@ class CoaddMapmaker:
             
     def write(self, output_root, output_db, band, platform, split_label, start_time, 
               stop_time, interval, unit='K', plot=False):
-        time_str = f"{start_time:%Y%m%d}_{stop_time:%Y%m%d}"
+        time_str = get_time_str(start_time, stop_time, interval)
         if isinstance(start_time, dt.datetime):
             start_time = start_time.timestamp()
         if isinstance(stop_time, dt.datetime):
@@ -129,7 +136,7 @@ class CoaddMapmaker:
             row_values = [platform, band, 'full', oname, self.geom_file_path, self.data['obslist'], start_time, stop_time]
         else:
             row_values = [platform, band, split_label, oname, self.geom_file_path, self.data['obslist'], start_time, stop_time]
-        insert_stmt = f'INSERT OR REPLACE INTO {interval} ({",".join(col_names)}) VALUES ({placeholders})'
+        insert_stmt = f'INSERT OR REPLACE INTO [{interval}] ({",".join(col_names)}) VALUES ({placeholders})'
         cur.execute(insert_stmt, row_values)
         conn.commit()
         conn.close()
@@ -147,9 +154,10 @@ class CoaddMapmaker:
         
 def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
                     start_time, stop_time, interval, geom_file_prefix, 
-                    overwrite=False, logger=None):
+                    overwrite=False, logger=None, obs_ids=None):
     """
     Queries the atomic database and setup the CoaddMapmaker object.
+    If obs_ids is given, only atomic maps of those obs are coadded.
     """
     if isinstance(start_time, dt.datetime):
         start_time = start_time.timestamp()
@@ -170,10 +178,10 @@ def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
         conn = sqlite3.connect(output_db)
         cur = conn.cursor()
         if '+' in split_label:
-            query_stmt = f"SELECT {','.join(columns)} FROM {lower_interval} WHERE telescope = ? AND freq_channel = ? AND split_label = 'full' AND start_time >= ? AND stop_time <= ?"
+            query_stmt = f"SELECT {','.join(columns)} FROM [{lower_interval}] WHERE telescope = ? AND freq_channel = ? AND split_label = 'full' AND start_time >= ? AND stop_time <= ?"
             cur.execute(query_stmt, (platform,band,start_time,stop_time,))
         else:
-            query_stmt = f"SELECT {','.join(columns)} FROM {lower_interval} WHERE telescope = ? AND freq_channel = ? AND split_label = ? AND start_time >= ? AND stop_time <= ?"
+            query_stmt = f"SELECT {','.join(columns)} FROM [{lower_interval}] WHERE telescope = ? AND freq_channel = ? AND split_label = ? AND start_time >= ? AND stop_time <= ?"
             cur.execute(query_stmt, (platform,band,split_label,start_time,stop_time,))
         rows = cur.fetchall()
         conn.close()
@@ -208,6 +216,10 @@ def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
                 cur.execute(query_stmt, (platform,split_label,start_time,stop_time,band,))
         rows = cur.fetchall()
         conn.close()
+        if obs_ids is not None:
+            # e.g. depth-1, only keep the obs grouped into this map
+            obs_ids = set(obs_ids)
+            rows = [row for row in rows if row[0] in obs_ids]
 
     data = {}
     for col in columns:
@@ -234,10 +246,10 @@ def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
         conn = sqlite3.connect(output_db)
         cur = conn.cursor()
         if '+' in split_label:
-            query_stmt = f"SELECT * FROM {interval} WHERE telescope = ? AND freq_channel = ? AND split_label = 'full' AND start_time = ? AND stop_time = ? AND obslist = ?"
+            query_stmt = f"SELECT * FROM [{interval}] WHERE telescope = ? AND freq_channel = ? AND split_label = 'full' AND start_time = ? AND stop_time = ? AND obslist = ?"
             cur.execute(query_stmt, (platform,band,start_time,stop_time,obslist,))
         else:
-            query_stmt = f"SELECT * FROM {interval} WHERE telescope = ? AND freq_channel = ? AND split_label = ? AND start_time = ? AND stop_time = ? AND obslist = ?"
+            query_stmt = f"SELECT * FROM [{interval}] WHERE telescope = ? AND freq_channel = ? AND split_label = ? AND start_time = ? AND stop_time = ? AND obslist = ?"
             cur.execute(query_stmt, (platform,band,split_label,start_time,stop_time,obslist,))
         rows = cur.fetchall()
         conn.close()
@@ -270,7 +282,7 @@ def write_coadd_map(mapmaker, output_root, output_db, band, platform, split_labe
         
 def make_coadd_map(atomic_db, output_root, output_db, band, platform, split_label,
                    start_time, stop_time, interval, geom_file_prefix, overwrite=False,
-                   unit='K', logger=None, plot=False):
+                   unit='K', logger=None, plot=False, obs_ids=None):
     """
     Makes coadded atomic maps from a given time interval.
     
@@ -295,7 +307,7 @@ def make_coadd_map(atomic_db, output_root, output_db, band, platform, split_labe
         Stop time for querying atomic maps.
     interval : str
         Interval to group atomic maps for coadding.
-        Examples: ["daily", "weekly", "monthly"]
+        Examples: ["daily", "weekly", "monthly", "depth-1"]
     geom_file_prefix : str
         Prefix path to geometry file, omitting the band.
     overwrite : bool
@@ -307,10 +319,14 @@ def make_coadd_map(atomic_db, output_root, output_db, band, platform, split_labe
         Logger for printing on the screen.
     plot : bool
         Set to True to also output PNG plots when writing maps.
+    obs_ids : list of str, optional
+        If given, only coadd the atomic maps of these obs within the time
+        interval. Used for depth-1, where obs come from the obs grouping.
     """
     mapmaker = setup_coadd_map(atomic_db, output_db, band, platform, 
                                split_label, start_time, stop_time, interval, 
-                               geom_file_prefix, overwrite=overwrite, logger=logger)
+                               geom_file_prefix, overwrite=overwrite, logger=logger,
+                               obs_ids=obs_ids)
     
     if not mapmaker:
         return False, "Map found in database and overwrite=False. Skipping."

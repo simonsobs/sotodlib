@@ -1,4 +1,5 @@
 from argparse import ArgumentParser
+import numpy as np
 import os
 import yaml
 import traceback
@@ -8,6 +9,7 @@ from dateutil.relativedelta import relativedelta
 from typing import Literal, Union, Dict, Any, Optional, Tuple, List
 
 from sotodlib import mapmaking
+from sotodlib.core import Context
 from sotodlib.site_pipeline.utils.logging import init_logger
 from sotodlib.site_pipeline.utils.pipeline import main_launcher
 from pixell import utils as putils
@@ -23,7 +25,10 @@ class CoaddAtomicConfig:
         Telescope platform. Choices: ["satp1", "satp2", "satp3", "lat"]
     interval : str
         Interval to group atomic maps for coadding.
-        Choices: ["daily", "weekly", "monthly"]
+        Choices: ["daily", "weekly", "monthly", "depth-1"]
+        "depth-1" groups atomic maps whose observations share the same
+        scanning pattern (elevation, azimuth center and throw) into the same
+        map, following sotodlib.mapmaking.obs_grouping.
     start_time : str
         Start time for querying atomic maps, in format "%Y-%m-%dT%H:%M:%S%z"
         Example: "2025-08-19T12:00:00+00:00"
@@ -53,11 +58,16 @@ class CoaddAtomicConfig:
         Path to directory for output map files.
     plot : bool
         Set to True to also output PNG plots when writing maps.
+    context : str
+        Path to context file. Required for "depth-1", where the obsdb is
+        used to get the scanning parameters of each observation.
+    min_dur : float
+        Minimum obs duration in seconds for "depth-1" grouping. Default 120.
     """
     def __init__(
         self,
         platform: Literal["satp1", "satp2", "satp3", "lat"],
-        interval: Literal["daily", "weekly", "monthly"],
+        interval: Literal["daily", "weekly", "monthly", "depth-1"],
         start_time: Union[dt.datetime, float, str],
         stop_time: Union[dt.datetime, float, str, None] = None,
         start_weekday: int = 6,
@@ -69,7 +79,9 @@ class CoaddAtomicConfig:
         unit: str = 'K',
         overwrite: bool = False,
         output_root: str = None,
-        plot: bool = False
+        plot: bool = False,
+        context: str = None,
+        min_dur: float = None,
     ) -> None:
         self.platform: Literal["satp1", "satp2", "satp3", "lat"] = platform
         self.interval = interval
@@ -82,6 +94,8 @@ class CoaddAtomicConfig:
         self.overwrite = overwrite
         self.output_root = output_root
         self.plot = plot
+        self.context = context
+        self.min_dur = min_dur
         
         def convert_to_datetime(
             time: Union[dt.datetime, float, str, None],
@@ -100,6 +114,13 @@ class CoaddAtomicConfig:
         self.start_time = convert_to_datetime(start_time)
         self.stop_time = convert_to_datetime(stop_time)
         self.time_intervals: List[Tuple[dt.datetime, dt.datetime]] = []
+        # For depth-1, list of obs_ids for each element of time_intervals
+        self.obs_groups: List[Optional[List[str]]] = []
+        if self.interval == "depth-1":
+            self.time_intervals, self.obs_groups = get_depth1_groups(
+                self.atomic_db, self.context, self.platform, self.start_time,
+                self.stop_time, min_dur=self.min_dur)
+            return
         time_of_day = dt.time(self.start_time.hour, self.start_time.minute, self.start_time.second, tzinfo=self.start_time.tzinfo)
         if self.interval == "daily":
             delta = dt.timedelta(days=1)
@@ -122,12 +143,60 @@ class CoaddAtomicConfig:
                 # Give a buffer of 1 hour to compile report for previous interval
                 break
             self.time_intervals.append((start, stop))
+            self.obs_groups.append(None)
             start += delta
             
     @classmethod
     def from_yaml(cls, path) -> "CoaddAtomicConfig":
         with open(path, "r") as f:
             return CoaddAtomicConfig(**yaml.safe_load(f))
+
+
+def get_depth1_groups(atomic_db, context, platform, start_time, stop_time,
+                      min_dur=None):
+    """
+    Take the list of obs with valid atomic maps between start_time and
+    stop_time and pass it to the depth-1 obs grouping
+    (mapmaking.build_obslists with mode='depth_1') to get which obs belong
+    to the same depth-1 map. Returns the list of (start, stop) of each
+    depth-1 period and the matching list of obs_ids in each of them.
+    """
+    if context is None:
+        raise ValueError("A context file is required for the depth-1 interval")
+    conn = sqlite3.connect(atomic_db)
+    cur = conn.cursor()
+    cur.execute("SELECT DISTINCT obs_id FROM atomic WHERE telescope = ? "
+                "AND ctime >= ? AND ctime < ? AND valid=1",
+                (platform, start_time.timestamp(), stop_time.timestamp(),))
+    ids = [row[0] for row in cur.fetchall()]
+    conn.close()
+    if len(ids) == 0:
+        return [], []
+    query = "obs_id in (%s)" % ",".join(["'%s'" % i for i in ids])
+    # per_tube=True so the keys are (pid, tube, band); we only need the pid
+    obslists, obskeys, periods, obs_infos = mapmaking.build_obslists(
+        Context(context), query, mode='depth_1', per_tube=True, min_dur=min_dur)
+    groups = {}
+    for key in obskeys:
+        groups.setdefault(key[0], set()).update(o[0] for o in obslists[key])
+    obs_start = dict(zip(obs_infos.obs_id, obs_infos.timestamp))
+    now = dt.datetime.now(tz=dt.timezone.utc).timestamp()
+    intervals, obs_groups = [], []
+    for pid in sorted(groups):
+        if pid < 0:
+            continue # obs outside any depth-1 period
+        start, stop = periods[pid]
+        if stop > now - 3600:
+            # Give a buffer of 1 hour, the depth-1 map may not be complete
+            continue
+        # Obs are assigned to periods by mid time, so the first obs may start
+        # before the period. Floor start, since the atomic ctime is the
+        # floored obs timestamp.
+        start = np.floor(min(start, min(obs_start[o] for o in groups[pid])))
+        intervals.append((dt.datetime.fromtimestamp(start, tz=dt.timezone.utc),
+                          dt.datetime.fromtimestamp(stop, tz=dt.timezone.utc)))
+        obs_groups.append(sorted(groups[pid]))
+    return intervals, obs_groups
 
 
 def main(config_file: str, verbosity: int) -> None:
@@ -141,8 +210,8 @@ def main(config_file: str, verbosity: int) -> None:
     logger.info(f"Database initialized at {cfg.output_db}")
     init_output_db(cfg.output_db, cfg.interval)
 
-    for start_time, stop_time in cfg.time_intervals:
-        time_str = f"{start_time:%Y%m%d}_{stop_time:%Y%m%d}"
+    for (start_time, stop_time), obs_ids in zip(cfg.time_intervals, cfg.obs_groups):
+        time_str = mapmaking.coadd_mapmaker.get_time_str(start_time, stop_time, cfg.interval)
         logger.info(f"Coadding interval {time_str}")
 
         for band in cfg.bands:
@@ -153,7 +222,8 @@ def main(config_file: str, verbosity: int) -> None:
                                                        cfg.output_db, band, cfg.platform, 
                                                        split_label, start_time, stop_time, 
                                                        cfg.interval, cfg.geom_file_prefix, 
-                                                       overwrite=cfg.overwrite, unit=cfg.unit, 
+                                                       overwrite=cfg.overwrite, unit=cfg.unit,
+                                                       obs_ids=obs_ids,
                                                        logger=logger, plot=cfg.plot)
                     if not success:
                         logger.warning(err)
@@ -166,7 +236,7 @@ def init_output_db(output_db, interval):
     conn = sqlite3.connect(output_db)
     cur = conn.cursor()
     create_stmt = f'''
-        CREATE TABLE IF NOT EXISTS {interval} (
+        CREATE TABLE IF NOT EXISTS [{interval}] (
             telescope TEXT,
             freq_channel TEXT,
             split_label TEXT,
