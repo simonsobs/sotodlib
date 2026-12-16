@@ -68,10 +68,10 @@ def save_first_guess(comm, outdir, first_guess, all_paths):
             pickle.dump(first_guess, f)
 
 
-def list_paths(indir, map_pattern, filter_prefix="HIERARCH FILTER"):
-    # My goal is to return the paths to and properties of the maps as keys/values in a dict. 
+def list_paths(comm, indir, map_pattern, filter_prefix="HIERARCH FILTER"):
+    # My goal is to return the paths to and properties of the maps as keys/values in a dict.
     # The key is the map name
-    # This function opens the header of the file matching map_pattern to see 
+    # This function opens the header of the file matching map_pattern to see
     # what parameters are in the folder, assuming they start with filter_prefix in there
     nobs = 0
     nmaps = 0
@@ -81,21 +81,37 @@ def list_paths(indir, map_pattern, filter_prefix="HIERARCH FILTER"):
     """ Let's assume the directory structure is like this:
     top directory/however many layers of filtering choices/obs_id-wafer/maps
     """
-    for root, dirs, files in os.walk(indir):
-        for file in files:
-            if file.ends_with(f"{map_pattern}.h5"):
-                map_path = os.path.join(root,file)
-                _, header = read_healpix(map_path, h=True)
-                oid = header["OBS"]
-                filter_dict = {k.split(":")[1]: v for k, v in header.items() if k.startswith(filter_prefix)}
-                #I'm not super convinced by my choice of the map path as key
-                all_paths_dict[map_path] = {"obs_id-wafer": oid, "filter_choices": filter_dict}
-                nmaps+=1
-                if oid not in all_obs:
-                    all_obs.append[oid]
-                    nobs += 1
-    
-    print(f"Found a total of {nmaps} configs for {nobs} wafer observations ")
+    if comm is None or comm.rank == 0:
+        for root, dirs, files in os.walk(indir):
+            for file in files:
+                if file.endswith(f"{map_pattern}.h5"):
+                    map_path = os.path.join(root, file)
+                    _, header = read_healpix(map_path, h=True)
+                    oid = header["OBS"]
+                    filter_dict = {
+                        k.split(":")[1]: v
+                        for k, v in header.items()
+                        if k.startswith(filter_prefix)
+                    }
+                    # I'm not super convinced by my choice of the map path as key
+                    all_paths_dict[map_path] = {
+                        "obs_id-wafer": oid,
+                        "filter_choices": filter_dict,
+                    }
+                    nmaps += 1
+                    if oid not in all_obs:
+                        all_obs.append(oid)
+                        nobs += 1
+
+        print(
+            f"Found a total of {nmaps} configs for {nobs} wafer observations ",
+            flush=True,
+        )
+
+    if comm is not None:
+        all_paths_dict = comm.bcast(all_paths_dict)
+        all_obs = comm.bcast(all_obs)
+
     return all_paths_dict, all_obs
 
 
@@ -106,8 +122,11 @@ def main(opts=None, comm=None):
 
     # Get optional MPI parameters
     rank = 0
+    ntask = 1
     if comm is not None:
         rank = comm.rank
+        ntask = comm.size
+    prefix = f"{rank:04} : "
 
     parser = argparse.ArgumentParser(description="Find optimal filter configuration")
     
@@ -299,7 +318,7 @@ def main(opts=None, comm=None):
     # Temporary fix ends
 
     if all_paths is None:
-        all_paths, all_obs = list_paths(args.indir, args.map_pattern)
+        all_paths, all_obs = list_paths(comm, args.indir, args.map_pattern)
 
     mapcache.load()
     if not mapcache.loaded:
@@ -332,7 +351,7 @@ def main(opts=None, comm=None):
                 raise RuntimeError(msg)
         if comm is not None:
             comm.Barrier()
-        mapcache.load_maps(all_paths)
+        mapcache.load_maps(list(all_paths.keys()))
         mapcache.save()
     if comm is not None:
         comm.Barrier()
