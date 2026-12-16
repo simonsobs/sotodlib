@@ -18,7 +18,8 @@ from sotodlib.site_pipeline.jobdb import JobManager, JState
 from sotodlib.site_pipeline.utils.pipeline import main_launcher
 from sotodlib.site_pipeline.utils.obsdb import get_obslist
 from sotodlib.preprocess import preprocess_util as pp_util
-from sotodlib.preprocess.archive import DEFAULT_BATCH_SIZE, PreprocessArchive
+from sotodlib.preprocess.archive import (
+    DEFAULT_BATCH_SIZE, BatchPublisher, PreprocessArchive, publish_recovered)
 from sotodlib.preprocess.preprocess_util import PreprocessErrors
 from sotodlib.preprocess import _Preprocess, Pipeline, processes
 
@@ -200,6 +201,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
             return
 
     group_by = np.atleast_1d(configs['subobs'].get('use', 'detset'))
+    batch_size = configs['archive'].get('batch_size', DEFAULT_BATCH_SIZE)
     run_list = []
 
     with PreprocessArchive(configs, group_by, logger=logger) as archive:
@@ -229,7 +231,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                     if 'NC' not in group:
                         run_list.append((obs_id, group))
 
-            archive.publish(raise_error=True)
+            publish_recovered(executor, [archive], batch_size)
             if not overwrite:
                 run_list = [r for r in run_list if not archive.has(*r)]
 
@@ -250,7 +252,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
             ]
             for _, obs_id, group in job_groups:
                 archive.recover(obs_id, group, remove=overwrite)
-            archive.publish(raise_error=True)
+            publish_recovered(executor, [archive], batch_size)
 
             for job, obs_id, group in job_groups:
                 if overwrite:
@@ -271,33 +273,31 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
             return
         logger.info(f'Run list created with {len(run_list)} obsid groups')
 
-        futures = []
-        futures_dict = {}
-        obs_errors = {}
+        obs_errors = {r[0]: [] for r in run_list}
 
-        for r in run_list:
-            futures.append(
-                executor.submit(
-                    preprocess_tod,
-                    obs_id=r[0],
-                    configs=configs,
-                    group=r[1],
-                    verbosity=verbosity,
-                    compress=compress,
-                    overwrite=overwrite,
-                    # groups already in the db were dropped from the run list
-                    group_done=False,
-                )
+        def submit(r):
+            return executor.submit(
+                preprocess_tod,
+                obs_id=r[0],
+                configs=configs,
+                group=r[1],
+                verbosity=verbosity,
+                compress=compress,
+                overwrite=overwrite,
+                # groups already in the db were dropped from the run list
+                group_done=False,
             )
-            futures_dict[futures[-1]] = (r[0], r[1])
-            if r[0] not in obs_errors:
-                obs_errors[r[0]] = []
 
-        total = len(futures)
-
-        # publish results, and then update the jobdb, every batch_size groups
-        batch_size = configs['archive'].get('batch_size', DEFAULT_BATCH_SIZE)
+        # a job is done only once its result is published
         job_updates = []
+
+        def on_publish(updates):
+            job_updates.extend(u for u in updates if u is not None)
+            if len(job_updates) >= jdb_batch_size:
+                pp_util.update_jobdb(jdb, job_updates)
+                job_updates.clear()
+
+        publisher = BatchPublisher(executor, [archive], batch_size, on_publish)
 
         if jobdb_path is not None:
             # get jobs up front since it is faster
@@ -310,11 +310,11 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
         pb_name = os.path.join(pb_path or '', f"pb_{str(int(time.time()))}.txt")
         try:
             with open(pb_name, 'w') as f:
-                for n_done, future in enumerate(
-                        tqdm(as_completed_callable(futures), total=total,
-                             desc="preprocess_tod", file=f,
-                             miniters=max(1, total // 100)), start=1):
-                    obs_id, group = futures_dict[future]
+                total = len(run_list)
+                for (obs_id, group), future in tqdm(
+                        publisher.run(run_list, submit), total=total,
+                        desc="preprocess_tod", file=f,
+                        miniters=max(1, total // 100)):
                     try:
                         out_dict, errors = future.result()
                         obs_errors[obs_id].append({'group': group, 'error': errors[0]})
@@ -326,14 +326,11 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                         out_dict = None
                         errors = (PreprocessErrors.ExecutorFutureError, errmsg, tb)
 
-                    futures.remove(future)
-
                     failed = errors[0] not in (None, PreprocessErrors.LoadSuccess)
-                    if out_dict is not None:
-                        archive.add(out_dict)
                     if failed:
                         pp_util.log_preprocess_error(errors, (obs_id, group), configs)
 
+                    job_update = None
                     if jobdb_path is not None:
                         tags = {}
                         tags["obs:obs_id"] = obs_id
@@ -343,22 +340,19 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                         # no open job when a done job is rerun without overwrite
                         job = tags_to_job.get(frozenset(tags.items()))
                         if job is not None:
-                            job_updates.append({
+                            job_update = {
                                 "job": job,
                                 "error": errors[0] if failed else None,
                                 "jstate": JState.failed if failed else JState.done,
-                            })
-
-                    # a job is done only once its result is published
-                    if (n_done % batch_size == 0 and archive.publish()
-                            and len(job_updates) >= jdb_batch_size):
-                        pp_util.update_jobdb(jdb, job_updates)
-                        job_updates = []
+                            }
+                    publisher.add([out_dict], job_update)
         finally:
             # also when the loop stops early
-            archive.publish(raise_error=True)
-            if job_updates:
-                pp_util.update_jobdb(jdb, job_updates)
+            try:
+                publisher.flush()
+            finally:
+                if job_updates:
+                    pp_util.update_jobdb(jdb, job_updates)
 
     logger.info(
         pp_util.summarize_preprocess_errors(obs_errors, run_list, raise_error)

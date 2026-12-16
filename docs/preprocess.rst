@@ -89,7 +89,8 @@ fields (e.g. detset, or ``["wafer_slot", "wafer.bandpass"]``), and
 - **Batches**: results are published every ``archive.batch_size`` groups (default
   50). Each batch is written to a new file, ``<filename>_<number>.h5``, and the
   index is then replaced in one step, so both can be read during a run. A larger
-  batch size gives fewer files, but results take longer to appear.
+  batch size gives fewer files, but results take longer to appear. The files are
+  written by the workers, between two groups; only the main process updates the index.
 - **Interrupted runs**: finished groups that were not published yet are kept in
   ``temp`` (or ``temp_proc``) next to the archive, and added by the next run that
   includes them.
