@@ -67,7 +67,8 @@ def get_hk(hkdb_cfg, aman=None, t_start=None, t_end=None):
 
 
 def preprocessing(
-    aman, hkdata, idxs=None, n_bins=40, delete_tod=True, make_iirc_coadd=False
+    aman, hkdata, idxs=None, n_bins=40, delete_tod=True, make_iirc_coadd=False,
+    chopping_kws=None, window_kws=None, filter_kws=None,
 ):
     """
     Preprocessing for stimulator data analysis using HK data.
@@ -90,6 +91,9 @@ def preprocessing(
         n_bins: Number of bins for co-adding data.
         delete_tod: Whether to delete TOD data after processing.
         make_iirc_coadd: Whether to make IIR filter co-added data.
+        chopping_kws: parameter for get_chopping_status function (min_step_duration, penalty).
+        window_kws: parameter for get_timing_cut function (dt_gain, dt_timeconstant, dt_wait, dt_buffer).
+        filter_kws: parameter for filtering function (hpf_cutoff, hpf_width, lpf_cutoff_factor, lpf_width_fraction).
     Return:
         valid_gain: bool, True if gain can be calculated, False otherwise.
         valid_timeconstant: bool, True if time constant can be calculated, False otherwise.
@@ -104,8 +108,8 @@ def preprocessing(
     aman.stm_cal.wrap(
         "sampling_rate", 1 / np.median(np.diff(aman.timestamps)), overwrite=True
     )
-    get_chopping_status(aman)
-    get_timing_cut(aman)
+    get_chopping_status(aman, **chopping_kws)
+    get_timing_cut(aman, **window_kws)
     get_chopping_freqs(aman)
     get_signal_temp(aman, hkdata)
 
@@ -138,7 +142,7 @@ def preprocessing(
         else:
             filter_freq = CHOPPING_FREQS[freq_key]
 
-        filtering(aman, freq_key, filter_freq, delete_tod=delete_tod)
+        filtering(aman, freq_key, filter_freq, delete_tod=delete_tod, **filter_kws)
         get_coadd_data(aman, freq_key, n_bins, det_mask)
         if delete_tod:
             aman.move(f"signal_lpf_{freq_key}", None)
@@ -155,7 +159,7 @@ def preprocessing(
 def calc_gain(aman):
     """
     Calculate the gain of the detectors.
-    Gain is the amplitude of the fundamental sine wave (a0)
+    Gain is the reciprocal of the amplitude of the fundamental sine wave (a0)
     normalized to a typical temperature of 750 K by the measured heater/env temperatures.
     Results are written into aman.stm_cal.
 
@@ -165,7 +169,7 @@ def calc_gain(aman):
     heater_temp = aman.stm_cal.temps[aman.stm_cal.positions.vals == "heater"][0][0]
     env_temp = aman.stm_cal.temps[aman.stm_cal.positions.vals == "env"][0][0]
 
-    arr = abs(aman.stm_cal["fit_coadd"]["lpf"]["f1_gain"]["a0"]) * (
+    arr = 1 / abs(aman.stm_cal["fit_coadd"]["lpf"]["f1_gain"]["a0"]) * (
         STM_NORMALIZE_TEMP / (heater_temp - env_temp)
     )
     aman.stm_cal.wrap("stm_gain", arr, [(0, "dets")], overwrite=True)
@@ -184,7 +188,6 @@ def calc_timeconstant(aman, idxs=None, method="leastsq", fit_kws=None):
 
     Args:
         aman: Axis manager of TOD data, including timestamps and raw signal.
-        hkdata: HK data for aman.
         idxs: List of detector indices for calculation. If None, all detectors are calculated.
         method: Fitting method to use.
         fit_kws: Keyword arguments for the fitting function.
@@ -284,7 +287,7 @@ def calc_timeconstant(aman, idxs=None, method="leastsq", fit_kws=None):
 
     if "stm_gain" in aman.stm_cal:
         f = aman.stm_cal.chopping_freqs[aman.stm_cal.chopping_freq_key.vals == "f1"][0]
-        correction_factor = 1 / func_response_amplitude(
+        correction_factor = func_response_amplitude(
             f=f, tau=aman.stm_cal["fit_amp"]["lpf"]["tau"], a=1
         )
         aman.stm_cal.wrap(
@@ -936,7 +939,6 @@ def fill_result(field, result, i_det):
         field: field in the axis manager to fill data
         result: lmfit result
         i_det: detector index
-        fit_key: type of fit. 'fit_coadd', 'fit_amp', 'fit_phase__fix_tau', or 'fit_phase__free'
     """
     for key in result.params.keys():
         field[key][i_det] = result.params[key].value
