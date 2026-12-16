@@ -20,7 +20,7 @@ from sotodlib.core import Context
 from sotodlib.io import hk_utils
 from sotodlib.preprocess import preprocess_util
 from sotodlib.preprocess.archive import (
-    DEFAULT_BATCH_SIZE, PreprocessArchive, save_to_archive)
+    ArchiveBusyError, DEFAULT_BATCH_SIZE, PreprocessArchive, save_to_archive)
 from sotodlib.site_pipeline.utils.pipeline import main_launcher
 from sotodlib.utils.procs_pool import get_exec_env
 from so3g.proj import coords as so3g_coords
@@ -397,7 +397,7 @@ def main(
     L.info(f'Running {len(obslists_arr)} maps after removing duplicate maps')
 
     # Add results left by interrupted runs to the preprocessing archives. If an
-    # archive is read-only, skip this: missing groups are just recomputed.
+    # archive is busy or read-only, skip this: missing groups are just recomputed.
     group_by = np.atleast_1d(preprocess_config[0]['subobs'].get('use', 'detset'))
     temp_subdirs = ['temp', 'temp_proc']
     for p_config, subdir in zip(preprocess_config, temp_subdirs):
@@ -406,7 +406,7 @@ def main(
                 for obslist in obslists_arr:
                     for obs_id, detset, band in (obs[:3] for obs in obslist):
                         archive.recover(obs_id, [detset, band])
-        except PermissionError as e:
+        except (ArchiveBusyError, PermissionError) as e:
             L.warning(str(e))
 
     run_list = []
