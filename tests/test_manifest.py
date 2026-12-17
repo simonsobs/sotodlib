@@ -358,6 +358,14 @@ class TestAtomicToFile(unittest.TestCase):
         # the open reader still sees its complete snapshot
         self.assertEqual(len(cursor.fetchall()), 999)
 
+    def test_uncommitted_changes(self):
+        """Rows not committed yet are written too, without waiting for a commit."""
+        db = self.get_db(2)
+        db.add_entry({'obs:obs_id': 'new'}, 'a.h5', commit=False)
+        self.assertTrue(db.conn.in_transaction)
+        db.to_file(self.path)
+        self.assertEqual(self.count(), 3)
+
     def test_failure_keeps_old_file(self):
         for name in ['index.sqlite', 'index.gz']:
             path = os.path.join(self.dir, name)
