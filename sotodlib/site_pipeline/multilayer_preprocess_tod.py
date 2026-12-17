@@ -135,11 +135,7 @@ def _check_init_jobdb(
     job : jobdb.Job or None
         New job to add to init db. None if none are to be added.
     """
-    # build tags
-    tags = {'obs:obs_id': obs_id}
-    for gb, g in zip(group_by, group):
-        tags[f'dets:{gb}'] = g
-
+    tags = pp_util.group_tags(obs_id, group_by, group)
     init_job = init_jobs_map.get(frozenset(tags.items()))
 
     # make job if it doesn't exist
@@ -203,7 +199,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
 
     tqdm.monitor_interval = 0
 
-    configs_init, context_init = pp_util.get_preprocess_context(configs_init)
+    configs_init, _ = pp_util.get_preprocess_context(configs_init)
     configs_proc, context_proc = pp_util.get_preprocess_context(configs_proc)
 
     logger = pp_util.init_logger("preprocess", verbosity=verbosity)
@@ -211,7 +207,6 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
     # jobdb
     jobdb_path, jdb_batch_size = pp_util.get_jobdb_config(configs_proc)
     if jobdb_path is not None:
-        os.makedirs(os.path.dirname(os.path.abspath(jobdb_path)), exist_ok=True)
         jdb = JobManager(sqlite_file=jobdb_path)
     elif run_from_jobdb:
         raise ValueError(f"Need a jobdb if using it to make a run_list.")
@@ -252,10 +247,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
             # get init jobs
             new_init_jobs = []
             init_jobs = jdb.get_jobs(jclass="init")
-            init_jobs_map = {
-                frozenset({k: v for k, v in j.tags.items() if k != 'error'}.items()): j
-                for j in init_jobs
-            }
+            init_jobs_map = pp_util.jobs_by_tags(init_jobs)
 
         if not run_from_jobdb:
             obs_groups = []
@@ -394,16 +386,10 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
         if jobdb_path is not None:
             # get jobs up front since it is faster
             init_jobs = jdb.get_jobs(jclass="init", jstate=JState.open)
-            tags_to_job_init = {
-                frozenset({k: v for k, v in j.tags.items() if k != 'error'}.items()): j
-                for j in init_jobs
-            }
+            tags_to_job_init = pp_util.jobs_by_tags(init_jobs)
 
             proc_jobs = jdb.get_jobs(jclass="proc", jstate=JState.open)
-            tags_to_job_proc = {
-                frozenset({k: v for k, v in j.tags.items() if k != 'error'}.items()): j
-                for j in proc_jobs
-            }
+            tags_to_job_proc = pp_util.jobs_by_tags(proc_jobs)
 
         pb_name = os.path.join(pb_path or '', f"pb_{str(int(time.time()))}.txt")
         try:
@@ -431,11 +417,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
 
                     group_updates = []
                     if jobdb_path is not None:
-                        tags = {}
-                        tags["obs:obs_id"] = obs_id
-                        for gb, g in zip(group_by, group):
-                            tags['dets:' + gb] = g
-
+                        tags = pp_util.group_tags(obs_id, group_by, group)
                         # get both init and proc
                         for tags_to_job in (tags_to_job_init, tags_to_job_proc):
                             job = tags_to_job.get(frozenset(tags.items()))

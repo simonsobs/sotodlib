@@ -207,6 +207,8 @@ class JobManager:
             if url is None:
                 if sqlite_file is None:
                     sqlite_file = 'my_jobs.db'
+                if sqlite_file != ':memory:':
+                    os.makedirs(os.path.dirname(os.path.abspath(sqlite_file)), exist_ok=True)
                 engine = sqy.create_engine(
                     f'sqlite:///{sqlite_file}',
                     connect_args={'timeout': 3})
