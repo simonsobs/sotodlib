@@ -379,10 +379,6 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
             if len(job_updates) >= jdb_batch_size:
                 pp_util.try_update_jobdb(jdb, job_updates, logger)
 
-        # init first, because proc results are useless without it
-        publisher = BatchPublisher(executor, [init_archive, proc_archive], batch_size,
-                                   on_publish)
-
         if jobdb_path is not None:
             # get jobs up front since it is faster
             init_jobs = jdb.get_jobs(jclass="init", jstate=JState.open)
@@ -393,7 +389,10 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
 
         pb_name = os.path.join(pb_path or '', f"pb_{str(int(time.time()))}.txt")
         try:
-            with open(pb_name, 'w') as f:
+            # init first, because proc results are useless without it
+            with (open(pb_name, 'w') as f,
+                  BatchPublisher(executor, [init_archive, proc_archive], batch_size,
+                                 on_publish) as publisher):
                 total = len(run_list)
                 for (obs_id, group), future in tqdm(
                         publisher.run(run_list, submit), total=total,
@@ -432,11 +431,8 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                     publisher.add([out_dict_init, out_dict_proc], group_updates)
         finally:
             # also when the loop stops early
-            try:
-                publisher.flush()
-            finally:
-                if job_updates:
-                    pp_util.try_update_jobdb(jdb, job_updates, logger)
+            if job_updates:
+                pp_util.try_update_jobdb(jdb, job_updates, logger)
 
     logger.info(
         pp_util.summarize_preprocess_errors(obs_errors, run_list, raise_error)

@@ -336,7 +336,7 @@ class TestBatchPublisher(ArchiveTestCase):
                 for i in range(4):  # two batches are packed at the same time
                     publisher.add([self.make_result(f'obs{i}', value=i)], i)
                 self.assertEqual(len(publisher.packing), 2)
-                self.assertEqual(list(publisher.run([], None)), [])
+                publisher.drain()
                 self.assertEqual(sorted(i[0] for i in self.read()), ['obs2', 'obs3'])
                 publisher.flush()
         self.check(4)
