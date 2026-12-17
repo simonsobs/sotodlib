@@ -74,8 +74,7 @@ class PreprocessArchive:
         self.subdir = subdir
         self.logger = logger or pp_util.init_logger("preprocess")
         self.index = os.path.abspath(configs['archive']['index'])
-        self.policy_file = Path(
-            os.path.abspath(configs['archive']['policy']['filename']))
+        self.policy_file = Path(os.path.abspath(configs['archive']['policy']['filename']))
         self.db = None
         self.pending = {}
 
@@ -86,18 +85,15 @@ class PreprocessArchive:
         try:
             # Opening the file creates it if needed, and makes sqlite roll back a
             # transaction interrupted by a crash.
-            pp_util.get_preprocess_db(self.configs, self.group_by,
-                                      self.logger).conn.close()
+            pp_util.get_preprocess_db(self.configs, self.group_by, self.logger).conn.close()
             self.db = ManifestDb.from_file(self.index)
             # Files that a killed run was still writing
-            name = re.compile(re.escape(self.policy_file.stem)
-                              + r'_[0-9a-f]{32}\.h5\.tmp')
+            name = re.compile(re.escape(self.policy_file.stem) + r'_[0-9a-f]{32}\.h5\.tmp')
             for path in list(self.policy_file.parent.iterdir()):
                 if name.fullmatch(path.name):
                     path.unlink()
             temp_dir = self.policy_file.parent / self.subdir
-            self._leftovers = (set(os.listdir(temp_dir))
-                               if temp_dir.is_dir() else set())
+            self._leftovers = set(os.listdir(temp_dir)) if temp_dir.is_dir() else set()
         except BaseException:
             self._lock_file.close()
             raise
@@ -114,6 +110,7 @@ class PreprocessArchive:
         # The file is left in place: deleting it would let two processes hold
         # locks on different files with the same name.
         path = self.index + '.lock'
+        # It is kept open until __exit__: closing the file releases the lock.
         self._lock_file = open(path, 'a+')
         try:
             fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -123,15 +120,21 @@ class PreprocessArchive:
             self._lock_file.close()
             raise ArchiveBusyError(
                 f"{self.index} is being written by another process ({owner}). "
-                "Only one job can write to an archive at a time.") from None
+                "Only one job can write to an archive at a time."
+            ) from None
         except BaseException:
             self._lock_file.close()
             raise
-        self._lock_file.truncate(0)
-        self._lock_file.write(
-            f"host {socket.gethostname()}, pid {os.getpid()}, "
-            f"slurm job {os.getenv('SLURM_JOB_ID')}\n")
-        self._lock_file.flush()
+        owner = f"host {socket.gethostname()}, pid {os.getpid()}"
+        if os.getenv('SLURM_JOB_ID'):
+            owner += f", slurm job {os.getenv('SLURM_JOB_ID')}"
+        try:
+            self._lock_file.truncate(0)
+            self._lock_file.write(owner + "\n")
+            self._lock_file.flush()
+        except BaseException:
+            self._lock_file.close()
+            raise
 
     def has(self, obs_id, group):
         """Whether the group is in the index."""
@@ -145,8 +148,7 @@ class PreprocessArchive:
         if not self._leftovers:
             return False
         dets = dict(zip(self.group_by, group))
-        out_dict = pp_util.get_preproc_group_out_dict(
-            obs_id, self.configs, dets, subdir=self.subdir)
+        out_dict = pp_util.get_preproc_group_out_dict(obs_id, self.configs, dets, subdir=self.subdir)
         temp_file = out_dict['temp_file']
         if os.path.basename(temp_file) not in self._leftovers:
             return False
@@ -183,16 +185,15 @@ class PreprocessArchive:
             if raise_error:
                 raise
             self.logger.exception(
-                f"Could not publish {len(self.pending)} results to {self.index}. "
-                "Will retry with the next batch.")
+                f"Could not publish {len(self.pending)} results to {self.index}. Will retry with the next batch."
+            )
             return False
         self.pending = {}
         return True
 
     def new_file(self):
         """Return a path for ``write_archive_file``, unique and not yet published."""
-        return self.policy_file.with_name(
-            f'{self.policy_file.stem}_{uuid.uuid4().hex}.h5.tmp')
+        return self.policy_file.with_name(f'{self.policy_file.stem}_{uuid.uuid4().hex}.h5.tmp')
 
     def publish_file(self, file, out_dicts):
         """Publish a file made by ``write_archive_file``, and delete the per-group files.
@@ -208,8 +209,12 @@ class PreprocessArchive:
         """
         stem = self.policy_file.stem
         numbers = [
-            int(m[1]) for m in (re.fullmatch(re.escape(stem) + r'_(\d+)\.h5', name)
-                                for name in os.listdir(self.policy_file.parent)) if m
+            int(m[1])
+            for m in (
+                re.fullmatch(re.escape(stem) + r'_(\d+)\.h5', name)
+                for name in os.listdir(self.policy_file.parent)
+            )
+            if m
         ]
         number = max(numbers, default=-1) + 1
         dest = self.policy_file.with_name(f'{stem}_{number:03d}.h5')
@@ -217,8 +222,7 @@ class PreprocessArchive:
             os.replace(file, dest)
             h5_path = os.path.relpath(dest, start=os.path.dirname(self.index))
             for out_dict in out_dicts:
-                self.db.add_entry(out_dict['db_data'], h5_path, commit=False,
-                                  replace=True)
+                self.db.add_entry(out_dict['db_data'], h5_path, commit=False, replace=True)
             self.db.to_file(self.index)
             self.db.conn.commit()
         except Exception:
@@ -340,8 +344,8 @@ class BatchPublisher:
                     out_dicts[i] = None
         except Exception:
             self.logger.exception(
-                f"Could not publish a batch of {len(entries)} groups. "
-                "Will retry with the next batch.")
+                f"Could not publish a batch of {len(entries)} groups. Will retry with the next batch."
+            )
             for file in files:
                 if file is not None:
                     file.unlink(missing_ok=True)
