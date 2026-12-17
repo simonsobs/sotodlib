@@ -177,6 +177,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
 
     jobdb_path, jdb_batch_size = pp_util.get_jobdb_config(configs)
     if jobdb_path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(jobdb_path)), exist_ok=True)
         jdb = JobManager(sqlite_file=jobdb_path)
     elif run_from_jobdb:
         raise ValueError(f"Need a jobdb if using it to make a run_list.")
