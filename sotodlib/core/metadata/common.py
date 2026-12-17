@@ -40,8 +40,13 @@ def sqlite_to_file(db, filename, overwrite=True, fmt=None):
     try:
         if fmt == 'sqlite':
             with closing(sqlite3.connect(temp_file)) as new_db:
-                new_db.executescript(' '.join(db.iterdump()))
-                new_db.commit()
+                if db.in_transaction:
+                    # backup() waits forever for an open transaction to end
+                    new_db.executescript(' '.join(db.iterdump()))
+                    new_db.commit()
+                else:
+                    # copies pages: much faster than a dump for large dbs
+                    db.backup(new_db)
         elif fmt == 'dump':
             with open(temp_file, 'w') as fout:
                 fout.writelines(db.iterdump())
