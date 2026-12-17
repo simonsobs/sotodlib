@@ -107,6 +107,7 @@ class CoaddMapmaker:
             
     def write(self, output_root, output_db, band, platform, split_label, start_time, 
               stop_time, interval, unit='K', plot=False):
+        # Carlos: the name here is either date in human format or ctime for the D1 maps
         time_str = get_time_str(start_time, stop_time, interval)
         if isinstance(start_time, dt.datetime):
             start_time = start_time.timestamp()
@@ -165,12 +166,10 @@ def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
         stop_time = stop_time.timestamp()
     lower_interval = None
     coadd_atomic = False
-
     if (interval == 'weekly') or (interval == 'monthly'):
         lower_interval = 'daily'
     else:
         coadd_atomic = True
-
     if lower_interval:
         logger.debug('Attempting to coadd from existing coadded maps')
         # Carlos: the full existing coadds would already exist for daily maps, so here you would just call full from output db
@@ -195,7 +194,7 @@ def setup_coadd_map(atomic_db, output_db, band, platform, split_label,
         conn = sqlite3.connect(atomic_db)
         cur = conn.cursor()
         # Carlos: when querying an atomic db, we need to always ask for actual maps, i.e. valid=True. There are some combinations such as ws0 and det_out
-        # which cannot exist. They are as rows in the atomic db but they are not real maps
+        # which cannot possibly exist. They are present in the atomic db as rows to keep track of them, but they are not actual maps and have valid=False
         if '+' in band:
             if '+' in split_label:
                 array = split_label.split('+')
