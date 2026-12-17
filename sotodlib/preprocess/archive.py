@@ -258,6 +258,10 @@ class BatchPublisher:
     on_publish : callable
         Optional. Called after a batch is published, with the list of the ``info``
         given to ``add``.
+
+    Use as a context manager: leaving it publishes the results that are left, also
+    after an error. Every task yielded by ``run`` must be given to ``add``, even
+    if it failed, so that it counts towards a batch.
     """
 
     def __init__(self, executor, archives, batch_size, on_publish=None):
@@ -269,6 +273,12 @@ class BatchPublisher:
         self.entries = []  # ([out_dict or None for each archive], info)
         self.n_new = 0  # entries added since the last attempt to pack
         self.packing = {}  # future: (entries, [file or None for each archive])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.flush()
 
     def run(self, items, submit):
         """Yield ``(item, future)`` as tasks finish, and wait for all the packing.
@@ -304,6 +314,13 @@ class BatchPublisher:
         self.n_new += 1
         if self.n_new >= self.batch_size:
             self._start_packing()
+
+    def drain(self):
+        """Wait for the batches being packed, and publish them."""
+        while self.packing:
+            done, _ = wait(list(self.packing), return_when=FIRST_COMPLETED)
+            for future in done:
+                self._finish_packing(future)
 
     def flush(self):
         """Publish the results that are left, without using the workers.
@@ -365,13 +382,11 @@ def publish_recovered(executor, archives, batch_size):
     are published one after the other, in the given order.
     """
     for archive in archives:
-        publisher = BatchPublisher(executor, [archive], batch_size)
         out_dicts, archive.pending = list(archive.pending.values()), {}
-        for out_dict in out_dicts:
-            publisher.add([out_dict])
-        for _ in publisher.run([], None):
-            pass
-        publisher.flush()
+        with BatchPublisher(executor, [archive], batch_size) as publisher:
+            for out_dict in out_dicts:
+                publisher.add([out_dict])
+            publisher.drain()
 
 
 def save_to_archive(configs, group_by, out_dicts, subdir='temp', logger=None):
