@@ -295,8 +295,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
         def on_publish(updates):
             job_updates.extend(u for u in updates if u is not None)
             if len(job_updates) >= jdb_batch_size:
-                pp_util.update_jobdb(jdb, job_updates)
-                job_updates.clear()
+                pp_util.try_update_jobdb(jdb, job_updates, logger)
 
         publisher = BatchPublisher(executor, [archive], batch_size, on_publish)
 
@@ -353,7 +352,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                 publisher.flush()
             finally:
                 if job_updates:
-                    pp_util.update_jobdb(jdb, job_updates)
+                    pp_util.try_update_jobdb(jdb, job_updates, logger)
 
     logger.info(
         pp_util.summarize_preprocess_errors(obs_errors, run_list, raise_error)

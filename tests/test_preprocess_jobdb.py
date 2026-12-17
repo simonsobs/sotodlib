@@ -2,6 +2,9 @@ import logging
 import os
 import tempfile
 import unittest
+from unittest import mock
+
+from sqlalchemy.exc import OperationalError
 
 from sotodlib.preprocess import preprocess_util
 from sotodlib.site_pipeline import jobdb
@@ -108,6 +111,28 @@ class TestPreprocessJobDb(unittest.TestCase):
             result = manager.get_jobs(jclass="init")
             self.assertTrue(all(job.jstate == jobdb.JState.done for job in result))
             self.assertTrue(all(job.lock is None for job in result))
+
+    def test_failed_update_is_retried(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            manager = jobdb.JobManager(
+                sqlite_file=os.path.join(tempdir, "jobs.sqlite")
+            )
+            job = manager.create_job("init", {"obs:obs_id": "0", "error": None})
+            updates = [{"job": job, "jstate": jobdb.JState.done, "error": None}]
+            logger = logging.getLogger("test")
+
+            error = OperationalError("commit", {}, Exception("disk I/O error"))
+            with mock.patch.object(manager, "unlock", side_effect=error), \
+                 self.assertLogs(logger, "ERROR"):
+                preprocess_util.try_update_jobdb(manager, updates, logger)
+            self.assertEqual(len(updates), 1)
+            self.assertIsNotNone(manager.get_jobs()[0].lock)
+
+            preprocess_util.try_update_jobdb(manager, updates, logger)
+            self.assertEqual(updates, [])
+            result = manager.get_jobs()[0]
+            self.assertEqual(result.jstate, jobdb.JState.done)
+            self.assertIsNone(result.lock)
 
 
 if __name__ == "__main__":
