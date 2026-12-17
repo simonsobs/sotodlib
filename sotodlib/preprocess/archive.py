@@ -4,6 +4,7 @@ import fcntl
 import os
 import re
 import socket
+import sqlite3
 import uuid
 from concurrent.futures import FIRST_COMPLETED, wait
 from itertools import islice
@@ -211,19 +212,28 @@ class PreprocessArchive:
         """
         dest = self.policy_file.with_name(
             f'{self.policy_file.stem}_{self._next_number:03d}.h5')
+        # to_file is only fast on committed rows, so a failed batch is undone by
+        # restoring this copy instead of a rollback.
+        before = sqlite3.connect(':memory:')
         try:
-            os.replace(file, dest)
-            h5_path = os.path.relpath(dest, start=os.path.dirname(self.index))
-            for out_dict in out_dicts:
-                self.db.add_entry(out_dict['db_data'], h5_path, commit=False, replace=True)
-            self.db.to_file(self.index)
-            self.db.conn.commit()
-        except Exception:
-            # otherwise the next batch would publish rows that point to a deleted file
-            self.db.conn.rollback()
-            file.unlink(missing_ok=True)
-            dest.unlink(missing_ok=True)
-            raise
+            self.db.conn.backup(before)
+            try:
+                os.replace(file, dest)
+                h5_path = os.path.relpath(dest, start=os.path.dirname(self.index))
+                for out_dict in out_dicts:
+                    self.db.add_entry(out_dict['db_data'], h5_path, commit=False,
+                                      replace=True)
+                self.db.conn.commit()
+                self.db.to_file(self.index)
+            except Exception:
+                # otherwise the next batch would publish rows that point to a deleted file
+                self.db.conn.rollback()
+                before.backup(self.db.conn)
+                file.unlink(missing_ok=True)
+                dest.unlink(missing_ok=True)
+                raise
+        finally:
+            before.close()
         self._next_number += 1
 
         self.logger.info(f"Published {len(out_dicts)} results to {self.index}")
