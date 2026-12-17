@@ -12,8 +12,8 @@ from sqlalchemy import desc, asc, or_, and_, not_
 from so3g.hk import load_range
 
 import sotodlib.core as core
-from sotodlib.io.load_smurf import load_file, SmurfStatus, G3tSmurf
-from sotodlib.io.g3tsmurf_db import Observations, Files, TimeCodes, SupRsyncType
+from sotodlib.io.load_smurf import load_file, SmurfStatus, L2Archive
+from sotodlib.io.l2_archive_db import L2Observations, Files, TimeCodes, SupRsyncType
 from sotodlib.io.g3thk_db import G3tHk
 
 from scipy.interpolate import interp1d
@@ -27,7 +27,7 @@ def get_obs_folder(obs_id, archive):
     everything is following the standard suprsync formatting.
     """
     session = archive.Session()
-    obs = session.query(Observations).filter(Observations.obs_id == obs_id).one()
+    obs = session.query(L2Observations).filter(L2Observations.obs_id == obs_id).one()
     session.close()
 
     return os.path.join(
@@ -69,76 +69,76 @@ def _get_last_oper(timestamp, stream_id, tag, session):
     smurf operations as defined by the data packaging setup.
     """
     obs = (
-        session.query(Observations)
+        session.query(L2Observations)
         .filter(
-            Observations.tag.like(tag),
-            Observations.timestamp <= timestamp,
-            Observations.stream_id == stream_id,
+            L2Observations.tag.like(tag),
+            L2Observations.timestamp <= timestamp,
+            L2Observations.stream_id == stream_id,
         )
-        .order_by(desc(Observations.timestamp))
+        .order_by(desc(L2Observations.timestamp))
         .first()
     )
     return obs
 
 
-def get_last_bg_map(my_obs_id, SMURF):
+def get_last_bg_map(my_obs_id, l2_archive):
     """Find the last bias group map relative to a specific observation ID.
 
     Note: Uses a tag search that was built into sodetlib ~Oct 2022.
     """
-    session = SMURF.Session()
-    obs = session.query(Observations).filter(Observations.obs_id == my_obs_id).one()
+    session = l2_archive.Session()
+    obs = session.query(L2Observations).filter(L2Observations.obs_id == my_obs_id).one()
     oper = _get_last_oper(obs.timestamp, obs.stream_id, "oper,bgmap%", session)
     if oper is None:
         logger.error(f"Unable to find bg_map associated with {my_obs_id}")
 
-    files = get_obs_outputs(oper.obs_id, SMURF)
+    files = get_obs_outputs(oper.obs_id, l2_archive)
     file = [f for f in files if "bg_map.npy" in f]
     if len(file) != 1:
         logger.error(
-            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, SMURF)}"
+            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, l2_archive)}"
         )
     session.close()
     return file[0]
 
 
-def get_last_bias_step(my_obs_id, SMURF):
+def get_last_bias_step(my_obs_id, l2_archive):
     """Find the last bias step analysis relative to a specific observation ID.
 
     Note: Uses a tag search that was built into sodetlib ~Oct 2022.
     """
-    session = SMURF.Session()
-    obs = session.query(Observations).filter(Observations.obs_id == my_obs_id).one()
+    session = l2_archive.Session()
+    obs = session.query(L2Observations).filter(L2Observations.obs_id == my_obs_id).one()
     oper = _get_last_oper(obs.timestamp, obs.stream_id, "oper,bias_steps%", session)
     if oper is None:
         logger.error(f"Unable to find Bias Step associated with {my_obs_id}")
 
-    files = get_obs_outputs(oper.obs_id, SMURF)
+    files = get_obs_outputs(oper.obs_id, l2_archive)
     file = [f for f in files if "bias_step_analysis.npy" in f]
     if len(file) != 1:
         logger.error(
-            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, SMURF)}"
+            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, l2_archive)}"
         )
     session.close()
     return file[0]
 
 
-def get_last_iv(my_obs_id, SMURF):
+def get_last_iv(my_obs_id, l2_archive):
     """Find the last IV analysis relative to a specific observation ID.
 
     Note: Uses a tag search that was built into sodetlib ~Oct 2022.
     """
-    session = SMURF.Session()
-    obs = session.query(Observations).filter(Observations.obs_id == my_obs_id).one()
+    session = l2_archive.Session()
+    obs = session.query(L2Observations).filter(L2Observations.obs_id == my_obs_id).one()
     oper = _get_last_oper(obs.timestamp, obs.stream_id, "oper,iv%", session)
     if oper is None:
         logger.error(f"Unable to find IV associated with {my_obs_id}")
 
-    files = get_obs_outputs(oper.obs_id, SMURF)
+    files = get_obs_outputs(oper.obs_id, l2_archive)
     file = [f for f in files if "iv_analysis.npy" in f]
     if len(file) != 1:
         logger.error(
-            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, SMURF)}"
+            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, l2_archive)}"
         )
     session.close()
     return file[0]
@@ -149,85 +149,85 @@ def _get_next_oper(timestamp, stream_id, tag, session):
     smurf operations as defined by the data packaging setup.
     """
     obs = (
-        session.query(Observations)
+        session.query(L2Observations)
         .filter(
-            Observations.tag.like(tag),
-            Observations.timestamp >= timestamp,
-            Observations.stream_id == stream_id,
+            L2Observations.tag.like(tag),
+            L2Observations.timestamp >= timestamp,
+            L2Observations.stream_id == stream_id,
         )
-        .order_by(asc(Observations.timestamp))
+        .order_by(asc(L2Observations.timestamp))
         .first()
     )
     return obs
 
 
-def get_next_bg_map(my_obs_id, SMURF):
+def get_next_bg_map(my_obs_id, l2_archive):
     """Find the next bias group map relative to a specific observation ID.
 
     Note: Uses a tag search that was built into sodetlib ~Oct 2022.
     """
-    session = SMURF.Session()
-    obs = session.query(Observations).filter(Observations.obs_id == my_obs_id).one()
+    session = l2_archive.Session()
+    obs = session.query(L2Observations).filter(L2Observations.obs_id == my_obs_id).one()
     oper = _get_next_oper(obs.timestamp, obs.stream_id, "oper,bgmap%", session)
     if oper is None:
         logger.error(f"Unable to find Bias Step associated with {my_obs_id}")
 
-    files = get_obs_outputs(oper.obs_id, SMURF)
+    files = get_obs_outputs(oper.obs_id, l2_archive)
     file = [f for f in files if "bg_map.npy" in f]
     if len(file) != 1:
         logger.error(
-            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, SMURF)}"
+            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, l2_archive)}"
         )
     session.close()
     return file[0]
 
 
-def get_next_bias_step(my_obs_id, SMURF):
+def get_next_bias_step(my_obs_id, l2_archive):
     """Find the next bias step analysis relative to a specific observation ID.
 
     Note: Uses a tag search that was built into sodetlib ~Oct 2022.
     """
-    session = SMURF.Session()
-    obs = session.query(Observations).filter(Observations.obs_id == my_obs_id).one()
+    session = l2_archive.Session()
+    obs = session.query(L2Observations).filter(L2Observations.obs_id == my_obs_id).one()
     oper = _get_next_oper(obs.timestamp, obs.stream_id, "oper,bias_steps%", session)
     if oper is None:
         logger.error(f"Unable to find Bias Step associated with {my_obs_id}")
 
-    files = get_obs_outputs(oper.obs_id, SMURF)
+    files = get_obs_outputs(oper.obs_id, l2_archive)
     file = [f for f in files if "bias_step_analysis.npy" in f]
     if len(file) != 1:
         logger.error(
-            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, SMURF)}"
+            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, l2_archive)}"
         )
     session.close()
     return file[0]
 
 
-def get_next_iv(my_obs_id, SMURF):
+def get_next_iv(my_obs_id, l2_archive):
     """Find the next IV analysis relative to a specific observation ID.
 
     Note: Uses a tag search that was built into sodetlib ~Oct 2022.
     """
-    session = SMURF.Session()
-    obs = session.query(Observations).filter(Observations.obs_id == my_obs_id).one()
+    session = l2_archive.Session()
+    obs = session.query(L2Observations).filter(L2Observations.obs_id == my_obs_id).one()
     oper = _get_next_oper(obs.timestamp, obs.stream_id, "oper,iv%", session)
     if oper is None:
         logger.error(f"Unable to find IV associated with {my_obs_id}")
 
-    files = get_obs_outputs(oper.obs_id, SMURF)
+    files = get_obs_outputs(oper.obs_id, l2_archive)
     file = [f for f in files if "iv_analysis.npy" in f]
     if len(file) != 1:
         logger.error(
-            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, SMURF)}"
+            f"Unable to find analysis file in {get_obs_folder(oper.obs_id, l2_archive)}"
         )
     session.close()
     return file[0]
 
 
-def check_timecodes(stream_id, start, stop, SMURF):
+def check_timecodes(stream_id, start, stop, l2_archive):
     """Check if we have timecode entries for a stream_id between
     start and stop timestamps"""
-    session = SMURF.Session()
+    session = l2_archive.Session()
     ## check the timecode dirs first
     t_codes = range(int(start // 1e5), int(stop // 1e5 + 1))
     q = session.query(TimeCodes).filter(
@@ -275,8 +275,8 @@ def get_batch(
     ----------
     obs_id : string
         Level 2 observation IDs
-    archive : G3tSmurf Instance
-        The G3tSmurf database connected to the obs_id
+    archive : L2Archive Instance
+        The L2Archive database connected to the obs_id
     ram_limit : None or float
         A (very simplistically calculated) limit on RAM per AxisManager. If
         specified it overrides all other inputs for how the AxisManager is
@@ -313,7 +313,7 @@ def get_batch(
     """
 
     session = archive.Session()
-    obs = session.query(Observations).filter(Observations.obs_id == obs_id).one()
+    obs = session.query(L2Observations).filter(L2Observations.obs_id == obs_id).one()
     db_files = session.query(Files).filter(Files.obs_id == obs_id).order_by(Files.start)
     filenames = sorted([f.name for f in db_files])
 
