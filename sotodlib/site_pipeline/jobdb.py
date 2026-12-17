@@ -217,6 +217,8 @@ class JobManager:
         self.engine = engine
         Base.metadata.create_all(self.engine)
         self.get_session = sessionmaker(bind=self.engine)
+        # job id -> owner, for locks that locked() could not release
+        self._unreleased = {}
 
     def _lockstr(self):
         return 'me%i' % os.getpid()
@@ -350,6 +352,8 @@ class JobManager:
         """
         if owner is None:
             owner = self._lockstr()
+
+        self._release_unreleased()
 
         single_input = isinstance(job_ids, (int, Job))
 
@@ -617,7 +621,25 @@ class JobManager:
 
         finally:
             if locked:
-                self.unlock(locked)
+                try:
+                    self.unlock(locked)
+                except Exception:
+                    # released by the next call to lock()
+                    self._unreleased.update({job.id: owner for job in locked})
+                    raise
+
+    def _release_unreleased(self):
+        """Release the locks that ``locked()`` failed to release, if they are
+        still held by the same owner."""
+        if not self._unreleased:
+            return
+        with self.session_scope() as session:
+            for job_id, owner in self._unreleased.items():
+                session.query(Job).filter(
+                    Job.id == job_id, Job.lock_owner == owner,
+                ).update({Job.lock: None, Job.lock_owner: None},
+                         synchronize_session=False)
+        self._unreleased = {}
 
     def get_resource(self, jclass, n=None, jstate='open', tags={}):
         jobs = self.get_jobs(jclass, jstate=jstate, tags=tags)

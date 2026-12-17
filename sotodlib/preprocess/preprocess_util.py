@@ -146,10 +146,6 @@ def try_update_jobdb(jdb, updates, logger):
     if not updates:
         return
     try:
-        # A failed attempt can leave its jobs locked
-        ids = {update["job"].id for update in updates}
-        jdb.clear_locks([job for job in jdb.get_jobs(locked=True, job_id=list(ids))
-                         if job.lock_owner == jdb._lockstr()])
         update_jobdb(jdb, updates)
     except (SQLAlchemyError, JobLockedError):
         logger.exception(f"Could not save {len(updates)} JobDB updates. "
