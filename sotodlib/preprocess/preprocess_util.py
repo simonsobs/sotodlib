@@ -154,6 +154,46 @@ def try_update_jobdb(jdb, updates, logger):
         updates.clear()
 
 
+def is_failure(errors):
+    """Whether the errors of a preprocessing task mean that it failed."""
+    return errors[0] not in (None, PreprocessErrors.LoadSuccess)
+
+
+def future_result(future, n_outputs, logger, obs_id, group):
+    """Return the result of a preprocessing task as ``(out_dicts, errors)``.
+
+    ``out_dicts`` holds the ``n_outputs`` output dicts that the task returned
+    before its errors. A task that raised counts as an ``ExecutorFutureError``,
+    with no outputs.
+    """
+    try:
+        *out_dicts, errors = future.result()
+    except Exception as e:
+        errmsg, tb = PreprocessErrors.get_errors(e)
+        logger.error(f"Executor Future Result Error for {obs_id}: {group}:\n{errmsg}\n{tb}")
+        return [None] * n_outputs, (PreprocessErrors.ExecutorFutureError, errmsg, tb)
+    if not is_failure(errors):
+        logger.info(f"{obs_id}: {group} extracted successfully")
+    return out_dicts, errors
+
+
+def make_job_updates(job_maps, obs_id, group_by, group, errors):
+    """Return the JobDB updates for the result of a group.
+
+    ``job_maps`` holds one ``jobs_by_tags`` map per job class to update. Groups
+    without a job in a map are skipped: a done job rerun without overwrite has
+    no open job.
+    """
+    key = frozenset(group_tags(obs_id, group_by, group).items())
+    failed = is_failure(errors)
+    return [
+        {"job": job,
+         "error": errors[0] if failed else None,
+         "jstate": JState.failed if failed else JState.done}
+        for job in (m.get(key) for m in job_maps) if job is not None
+    ]
+
+
 def summarize_preprocess_errors(obs_errors, run_list, raise_error=False):
     """Count up number of failed preprocess groups and obs_ids."""
     n_obs_fail = 0

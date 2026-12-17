@@ -20,7 +20,6 @@ from sotodlib.site_pipeline.utils.obsdb import get_obslist
 from sotodlib.preprocess import preprocess_util as pp_util
 from sotodlib.preprocess.archive import (
     DEFAULT_BATCH_SIZE, BatchPublisher, PreprocessArchive, publish_recovered)
-from sotodlib.preprocess.preprocess_util import PreprocessErrors
 from sotodlib.preprocess import _Preprocess, Pipeline, processes
 
 
@@ -290,14 +289,15 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
         job_updates = []
 
         def on_publish(updates):
-            job_updates.extend(u for u in updates if u is not None)
+            job_updates.extend(u for us in updates for u in us)
             if len(job_updates) >= jdb_batch_size:
                 pp_util.try_update_jobdb(jdb, job_updates, logger)
 
+        # get jobs up front since it is faster
+        job_maps = []
         if jobdb_path is not None:
-            # get jobs up front since it is faster
-            jobs = jdb.get_jobs(jclass="init", jstate=JState.open)
-            tags_to_job = pp_util.jobs_by_tags(jobs)
+            job_maps.append(pp_util.jobs_by_tags(
+                jdb.get_jobs(jclass="init", jstate=JState.open)))
 
         pb_name = os.path.join(pb_path or '', f"pb_{str(int(time.time()))}.txt")
         try:
@@ -308,33 +308,13 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                         publisher.run(run_list, submit), total=total,
                         desc="preprocess_tod", file=f,
                         miniters=max(1, total // 100)):
-                    try:
-                        out_dict, errors = future.result()
-                        obs_errors[obs_id].append({'group': group, 'error': errors[0]})
-                        logger.info(f"{obs_id}: {group} extracted successfully")
-                    except Exception as e:
-                        errmsg, tb = PreprocessErrors.get_errors(e)
-                        logger.error(f"Executor Future Result Error for {obs_id}: {group}:\n{errmsg}\n{tb}")
-                        obs_errors[obs_id].append({'group': group, 'error': PreprocessErrors.ExecutorFutureError})
-                        out_dict = None
-                        errors = (PreprocessErrors.ExecutorFutureError, errmsg, tb)
-
-                    failed = errors[0] not in (None, PreprocessErrors.LoadSuccess)
-                    if failed:
+                    out_dicts, errors = pp_util.future_result(
+                        future, 1, logger, obs_id, group)
+                    obs_errors[obs_id].append({'group': group, 'error': errors[0]})
+                    if pp_util.is_failure(errors):
                         pp_util.log_preprocess_error(errors, (obs_id, group), configs)
-
-                    job_update = None
-                    if jobdb_path is not None:
-                        tags = pp_util.group_tags(obs_id, group_by, group)
-                        # no open job when a done job is rerun without overwrite
-                        job = tags_to_job.get(frozenset(tags.items()))
-                        if job is not None:
-                            job_update = {
-                                "job": job,
-                                "error": errors[0] if failed else None,
-                                "jstate": JState.failed if failed else JState.done,
-                            }
-                    publisher.add([out_dict], job_update)
+                    publisher.add(out_dicts, pp_util.make_job_updates(
+                        job_maps, obs_id, group_by, group, errors))
         finally:
             # also when the loop stops early
             if job_updates:
