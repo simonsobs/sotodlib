@@ -10,6 +10,7 @@ import traceback
 import inspect
 from pathlib import Path
 from collections.abc import Mapping
+from sqlalchemy.exc import SQLAlchemyError
 from tqdm import tqdm
 from sotodlib.hwp import hwp_angle_model
 from sotodlib.coords import pointing_model
@@ -118,6 +119,27 @@ def update_jobdb(jdb, updates):
             for tag in job._tags:
                 if tag.key == "error":
                     tag.value = update["error"]
+
+
+def try_update_jobdb(jdb, updates, logger):
+    """Call ``update_jobdb``, but log database errors instead of raising them.
+
+    ``updates`` is emptied on success and left as is on failure, so that the
+    next call retries it.
+    """
+    if not updates:
+        return
+    try:
+        # A failed attempt can leave its jobs locked
+        ids = {update["job"].id for update in updates}
+        jdb.clear_locks([job for job in jdb.get_jobs(locked=True)
+                         if job.id in ids and job.lock_owner == jdb._lockstr()])
+        update_jobdb(jdb, updates)
+    except (SQLAlchemyError, JobLockedError):
+        logger.exception(f"Could not save {len(updates)} JobDB updates. "
+                         "Will retry with the next batch, if there is one.")
+    else:
+        updates.clear()
 
 
 def summarize_preprocess_errors(obs_errors, run_list, raise_error=False):
