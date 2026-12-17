@@ -121,6 +121,22 @@ def update_jobdb(jdb, updates):
                     tag.value = update["error"]
 
 
+def group_tags(obs_id, group_by, group):
+    """JobDB tags of a preprocessing group, without the error tag."""
+    tags = {'obs:obs_id': obs_id}
+    tags.update({f'dets:{gb}': g for gb, g in zip(group_by, group)})
+    return tags
+
+
+def jobs_by_tags(jobs):
+    """Map the tags of each job, without the error tag, to the job.
+
+    Look up a group with ``frozenset(group_tags(...).items())``.
+    """
+    return {frozenset((k, v) for k, v in j.tags.items() if k != 'error'): j
+            for j in jobs}
+
+
 def try_update_jobdb(jdb, updates, logger):
     """Call ``update_jobdb``, but log database errors instead of raising them.
 
@@ -132,8 +148,8 @@ def try_update_jobdb(jdb, updates, logger):
     try:
         # A failed attempt can leave its jobs locked
         ids = {update["job"].id for update in updates}
-        jdb.clear_locks([job for job in jdb.get_jobs(locked=True)
-                         if job.id in ids and job.lock_owner == jdb._lockstr()])
+        jdb.clear_locks([job for job in jdb.get_jobs(locked=True, job_id=list(ids))
+                         if job.lock_owner == jdb._lockstr()])
         update_jobdb(jdb, updates)
     except (SQLAlchemyError, JobLockedError):
         logger.exception(f"Could not save {len(updates)} JobDB updates. "
@@ -238,20 +254,13 @@ def filter_preproc_runlist_by_jobdb(jdb, jclass, db, run_list, group_by,
     done = 0
 
     existing_jobs = jdb.get_jobs(jclass)
-    tags_to_job = {
-        frozenset({k: v for k, v in j.tags.items() if k != 'error'}.items()): j
-        for j in existing_jobs
-    }
+    tags_to_job = jobs_by_tags(existing_jobs)
 
     new_jobs = []
     for r in tqdm(run_list, total=len(run_list),
                  desc="filtering by jobdb"):
-        tags = {}
-        tags["obs:obs_id"] = r[0]
-        for gb, g in zip(group_by, r[1]):
-            tags['dets:' + gb] = g
-
-        job = tags_to_job.get(frozenset(tags.items()), None)
+        tags = group_tags(r[0], group_by, r[1])
+        job = tags_to_job.get(frozenset(tags.items()))
         if not job:
             tags["error"] = None
             new_jobs.append(jdb.create_job(jclass, tags=tags, commit=False,
@@ -1155,7 +1164,7 @@ def find_db(obs_id, configs, dets, context=None, logger=None):
     return dbexist
 
 
-def get_preproc_group_out_dict(obs_id, configs, dets, context=None, subdir='temp'):
+def get_preproc_group_out_dict(obs_id, configs, dets, subdir='temp'):
     """This function returns a dictionary containing the data destination filename
     and the values to populate the manifest db.
 
@@ -1168,8 +1177,6 @@ def get_preproc_group_out_dict(obs_id, configs, dets, context=None, subdir='temp
     dets : dict
         Dictionary specifying which detectors/wafers to load see
         ``Context.obsdb.get_obs``.
-    context : core.Context
-        Optional. Context object used for data loading/querying.
     subdir : str
         Optional. Subdirectory to save the output files into.  If it does not
         exist, it is created.

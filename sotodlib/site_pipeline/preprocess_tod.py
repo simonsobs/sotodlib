@@ -177,7 +177,6 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
 
     jobdb_path, jdb_batch_size = pp_util.get_jobdb_config(configs)
     if jobdb_path is not None:
-        os.makedirs(os.path.dirname(os.path.abspath(jobdb_path)), exist_ok=True)
         jdb = JobManager(sqlite_file=jobdb_path)
     elif run_from_jobdb:
         raise ValueError(f"Need a jobdb if using it to make a run_list.")
@@ -227,8 +226,6 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                 # add results left by an interrupted run, or delete them if overwriting
                 for group in groups:
                     archive.recover(obs_id, group, remove=overwrite)
-
-                for group in groups:
                     if 'NC' not in group:
                         run_list.append((obs_id, group))
 
@@ -302,10 +299,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
         if jobdb_path is not None:
             # get jobs up front since it is faster
             jobs = jdb.get_jobs(jclass="init", jstate=JState.open)
-            tags_to_job = {
-                frozenset({k: v for k, v in j.tags.items() if k != 'error'}.items()): j
-                for j in jobs
-            }
+            tags_to_job = pp_util.jobs_by_tags(jobs)
 
         pb_name = os.path.join(pb_path or '', f"pb_{str(int(time.time()))}.txt")
         try:
@@ -332,11 +326,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
 
                     job_update = None
                     if jobdb_path is not None:
-                        tags = {}
-                        tags["obs:obs_id"] = obs_id
-                        for gb, g in zip(group_by, group):
-                            tags['dets:' + gb] = g
-
+                        tags = pp_util.group_tags(obs_id, group_by, group)
                         # no open job when a done job is rerun without overwrite
                         job = tags_to_job.get(frozenset(tags.items()))
                         if job is not None:

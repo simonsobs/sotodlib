@@ -89,9 +89,15 @@ class PreprocessArchive:
             self.db = ManifestDb.from_file(self.index)
             # Files that a killed run was still writing
             name = re.compile(re.escape(self.policy_file.stem) + r'_[0-9a-f]{32}\.h5\.tmp')
+            numbered = re.compile(re.escape(self.policy_file.stem) + r'_(\d+)\.h5')
+            numbers = []
             for path in list(self.policy_file.parent.iterdir()):
                 if name.fullmatch(path.name):
                     path.unlink()
+                elif m := numbered.fullmatch(path.name):
+                    numbers.append(int(m[1]))
+            # This process is the only writer, so it can count the files itself.
+            self._next_number = max(numbers, default=-1) + 1
             temp_dir = self.policy_file.parent / self.subdir
             self._leftovers = set(os.listdir(temp_dir)) if temp_dir.is_dir() else set()
         except BaseException:
@@ -112,23 +118,19 @@ class PreprocessArchive:
         path = self.index + '.lock'
         # It is kept open until __exit__: closing the file releases the lock.
         self._lock_file = open(path, 'a+')
-        try:
-            fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self._lock_file.seek(0)
-            owner = self._lock_file.read().strip()
-            self._lock_file.close()
-            raise ArchiveBusyError(
-                f"{self.index} is being written by another process ({owner}). "
-                "Only one job can write to an archive at a time."
-            ) from None
-        except BaseException:
-            self._lock_file.close()
-            raise
         owner = f"host {socket.gethostname()}, pid {os.getpid()}"
         if os.getenv('SLURM_JOB_ID'):
             owner += f", slurm job {os.getenv('SLURM_JOB_ID')}"
         try:
+            try:
+                fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self._lock_file.seek(0)
+                raise ArchiveBusyError(
+                    f"{self.index} is being written by another process "
+                    f"({self._lock_file.read().strip()}). "
+                    "Only one job can write to an archive at a time."
+                ) from None
             self._lock_file.truncate(0)
             self._lock_file.write(owner + "\n")
             self._lock_file.flush()
@@ -207,17 +209,8 @@ class PreprocessArchive:
         out_dicts : list of dict
             The results that it contains.
         """
-        stem = self.policy_file.stem
-        numbers = [
-            int(m[1])
-            for m in (
-                re.fullmatch(re.escape(stem) + r'_(\d+)\.h5', name)
-                for name in os.listdir(self.policy_file.parent)
-            )
-            if m
-        ]
-        number = max(numbers, default=-1) + 1
-        dest = self.policy_file.with_name(f'{stem}_{number:03d}.h5')
+        dest = self.policy_file.with_name(
+            f'{self.policy_file.stem}_{self._next_number:03d}.h5')
         try:
             os.replace(file, dest)
             h5_path = os.path.relpath(dest, start=os.path.dirname(self.index))
@@ -231,6 +224,7 @@ class PreprocessArchive:
             file.unlink(missing_ok=True)
             dest.unlink(missing_ok=True)
             raise
+        self._next_number += 1
 
         self.logger.info(f"Published {len(out_dicts)} results to {self.index}")
         for out_dict in out_dicts:

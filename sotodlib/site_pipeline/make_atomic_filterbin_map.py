@@ -475,7 +475,8 @@ def main(
             wn_label=args.wn_label,apply_wobble=args.apply_wobble,
             compress=args.compress)
             for r in run_list]
-    # results to add to each preprocessing archive
+    # results to add to each preprocessing archive, saved in batches here rather
+    # than by BatchPublisher so that the archive lock is only held while saving
     unsaved = [[] for _ in preprocess_config]
     for future in as_completed_callable(futures):
         L.info('New future as_completed result')
