@@ -45,6 +45,15 @@ def _write_archive_files(files):
         write_archive_file(temp_files, dest)
 
 
+def _check_temp_file(temp_file, dataset):
+    """Worker task: return why a per-group file is unusable, or None if it is good."""
+    try:
+        with h5py.File(temp_file, 'r') as f:
+            return None if dataset in f else f"no dataset {dataset}"
+    except OSError as e:
+        return str(e)
+
+
 class PreprocessArchive:
     """The only writer of a preprocessing archive.
 
@@ -52,7 +61,7 @@ class PreprocessArchive:
     Each batch goes to a new HDF5 file, which is never modified afterwards. The
     index is kept in memory and replaces the file on disk in one step, so it can be
     read at any time. Per-group files are deleted last: if the run dies, the next
-    one picks them up with ``recover``.
+    one picks them up with ``recover`` and ``publish_recovered``.
 
     Use as a context manager. Entering takes a lock on the archive, which is also
     released if the process is killed. Leaving publishes what is still pending.
@@ -78,6 +87,7 @@ class PreprocessArchive:
         self.policy_file = Path(os.path.abspath(configs['archive']['policy']['filename']))
         self.db = None
         self.pending = {}
+        self.recovered = {}
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.index), exist_ok=True)
@@ -144,9 +154,10 @@ class PreprocessArchive:
         return pp_util.db_has_group(self.db, obs_id, self.group_by, group)
 
     def recover(self, obs_id, group, remove=False):
-        """Add the per-group file left by an interrupted run, if there is one.
+        """Queue the per-group file left by an interrupted run, if there is one.
 
-        With ``remove``, delete the file instead. Returns True if a result was added.
+        It is checked and added to the archive by ``publish_recovered``. With
+        ``remove``, delete the file instead. Returns True if a file was queued.
         """
         if not self._leftovers:
             return False
@@ -156,13 +167,8 @@ class PreprocessArchive:
         if os.path.basename(temp_file) not in self._leftovers:
             return False
         if not remove:
-            try:
-                with h5py.File(temp_file, 'r') as f:
-                    if out_dict['db_data']['dataset'] in f:
-                        self.add(out_dict)
-                        return True
-            except OSError as e:
-                self.logger.warning(f"Cannot read {temp_file}: {e}")
+            self.recovered[temp_file] = out_dict
+            return True
         self.logger.info(f"Removing {temp_file}")
         os.remove(temp_file)
         return False
@@ -376,16 +382,23 @@ class BatchPublisher:
 
 
 def publish_recovered(executor, archives, batch_size):
-    """Publish the results added by ``PreprocessArchive.recover``.
+    """Publish the results queued by ``PreprocessArchive.recover``.
 
-    There can be many of them, so they are packed in batches by the workers. Archives
-    are published one after the other, in the given order.
+    There can be many of them, so the workers check them and pack them in batches.
+    Unusable files are deleted. Archives are published one after the other, in the
+    given order.
     """
     for archive in archives:
-        out_dicts, archive.pending = list(archive.pending.values()), {}
+        recovered, archive.recovered = archive.recovered, {}
+        datasets = [o['db_data']['dataset'] for o in recovered.values()]
+        errors = executor.map(_check_temp_file, recovered, datasets, chunksize=20)
         with BatchPublisher(executor, [archive], batch_size) as publisher:
-            for out_dict in out_dicts:
-                publisher.add([out_dict])
+            for (temp_file, out_dict), error in zip(recovered.items(), errors):
+                if error is None:
+                    publisher.add([out_dict])
+                else:
+                    archive.logger.warning(f"Removing unusable {temp_file}: {error}")
+                    os.remove(temp_file)
             publisher.drain()
 
 
