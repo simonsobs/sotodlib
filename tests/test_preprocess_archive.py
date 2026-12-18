@@ -12,6 +12,8 @@ import unittest
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from unittest import mock
 
+import h5py
+
 from sotodlib import core
 from sotodlib.core.metadata import ManifestDb
 from sotodlib.preprocess import preprocess_util as pp_util
@@ -154,6 +156,7 @@ class TestPreprocessArchive(ArchiveTestCase):
                 with self.archive() as archive:
                     self.assertTrue(archive.recover(obs_id, GROUPS[0]))
                     self.assertFalse(archive.recover(obs_id, GROUPS[1]))
+                    publish_recovered(LazyExecutor(), [archive], 2)
                 self.assertEqual(self.read()[(obs_id, *GROUPS[0])], i)
                 self.assertEqual(self.files(subdir='temp'), [])
 
@@ -161,12 +164,29 @@ class TestPreprocessArchive(ArchiveTestCase):
         bad = self.make_result('bad')['temp_file']
         with open(bad, 'wb') as f:
             f.write(b'truncated')
+        empty = self.make_result('empty')['temp_file']
+        with h5py.File(empty, 'w'):
+            pass
+        self.make_result('good', value=4)
         old = self.make_result('old')['temp_file']
         with self.archive() as archive:
-            self.assertFalse(archive.recover('bad', GROUPS[0]))
+            for obs_id in ('bad', 'empty', 'good'):
+                self.assertTrue(archive.recover(obs_id, GROUPS[0]))
             self.assertFalse(archive.recover('old', GROUPS[0], remove=True))
-        self.assertFalse(os.path.exists(bad) or os.path.exists(old))
+            self.assertFalse(os.path.exists(old))
+            publish_recovered(LazyExecutor(), [archive], 2)
+            self.assertFalse(archive.has('bad', GROUPS[0]))
+        self.assertEqual(self.files(subdir='temp'), [])
+        self.assertEqual(self.read(), {('good', *GROUPS[0]): 4})
+
+    def test_recovery_interrupted(self):
+        """Files that were queued but not published are left for the next run."""
+        self.make_result('obs0')
+        with self.assertRaises(Killed), self.archive() as archive:
+            archive.recover('obs0', GROUPS[0])
+            raise Killed
         self.assertEqual(self.read(), {})
+        self.assertEqual(len(self.files(subdir='temp')), 1)
 
     def test_failed_publish_is_retried(self):
         for target in ('sotodlib.preprocess.archive.os.fsync',
@@ -241,6 +261,9 @@ class LazyExecutor:
         future = Future()
         self.queue.append((future, func, args))
         return future
+
+    def map(self, func, *iterables, chunksize=1):
+        return map(func, *iterables)
 
     def step(self):
         future, func, args = self.queue.pop(0)
@@ -406,6 +429,9 @@ class FakeExecutor:
     def __init__(self, work):
         self.work = work
         self.submitted = []
+
+    def map(self, func, *iterables, chunksize=1):
+        return map(func, *iterables)
 
     def submit(self, func, *args, **kwargs):
         future = Future()
