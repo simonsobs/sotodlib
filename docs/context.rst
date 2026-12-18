@@ -530,10 +530,9 @@ following:
   the dataset.
 - Committing changes to the database (i.e. writing them to disk) can be
   slow, especially on certain filesystems.  If you are making many
-  updates in a row to the metadata index, consider using
-  :py:class:`DbBatchManager` or :py:class:`MultiDbBatchManager`
-  (see examples in their respective API documentations) to reduce I/O
-  overhead.
+  updates in a row to the metadata index, consider passing
+  ``commit=False`` to ``db.add_entry`` and calling
+  ``db.conn.commit()`` once per batch to reduce I/O overhead.
 
 
 .. _metadata-archives:
@@ -886,20 +885,6 @@ ManifestDb reference
 *The class documentation of ManifestDb should appear below.*
 
 .. autoclass:: ManifestDb
-   :special-members: __init__
-   :members:
-
-DbBatchManager reference
-------------------------
-
-.. autoclass:: DbBatchManager
-   :special-members: __init__
-   :members:
-
-MultiDbBatchManager reference
------------------------------
-
-.. autoclass:: MultiDbBatchManager
    :special-members: __init__
    :members:
 
