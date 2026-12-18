@@ -95,6 +95,7 @@ def preprocess_tod(configs: Union[str, dict],
                    verbosity: int = 0,
                    compress: bool = False,
                    overwrite: bool = False,
+                   db_exist: bool | None = None,
                   ):
     """Meant to be run as part of a batched script, this function calls the
     preprocessing pipeline a specific Observation ID and group combination
@@ -116,6 +117,9 @@ def preprocess_tod(configs: Union[str, dict],
         Whether or not to compress the preprocessing h5 files.
     overwrite : bool
         If True, overwrite contents of temporary h5 files.
+    db_exist : bool or None
+        Whether the db already has an entry for this group. If None, the db is
+        opened to check.
 
     Returns
     -------
@@ -141,6 +145,7 @@ def preprocess_tod(configs: Union[str, dict],
         overwrite=overwrite,
         save_archive=False,
         compress=compress,
+        db_init_exist=db_exist,
     )
 
     return out_dict, errors
@@ -236,18 +241,12 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
             obs_id = futures_dict[future]
             _, groups, get_groups_err = future.result()
 
-            if db is not None and not overwrite:
-                x = db.inspect({'obs:obs_id': obs_id})
-                if x is not None and len(x) != 0 and len(x) != len(groups):
-                    try:
-                        [groups.remove([a[f'dets:{gb}'] for gb in group_by]) for a in x]
-                    except Exception:
-                        logger.exception(
-                            f"filtering groups for {obs_id} failed; "
-                            f"groups={groups}, entry={x}, "
-                            f"get_groups_err={get_groups_err}"
-                        )
+            if get_groups_err[0] is not None:
+                logger.error(f"get_groups failed for {obs_id}: {get_groups_err}")
 
+            if db is not None:
+                groups = [g for g in groups
+                          if not pp_util.db_has_group(db, obs_id, group_by, g)]
 
             for group in groups:
                 if 'NC' not in group:
@@ -273,18 +272,12 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                     for _t in j._tags:
                         if _t.key == "error":
                             _t.value = None
-            elif db is not None:
-                x = db.inspect({'obs:obs_id': obs_id})
-                if x is not None and len(x) != 0 and len(x) != len(groups):
-                    for a in x:
-                        entry = [a[f'dets:{gb}'] for gb in group_by]
-                        if entry in groups:
-                            groups.remove(entry)
-                            # if it was found in the db but is still in open
-                            # jobs, then it was added by cleanup_obs and
-                            # should be set to done.
-                            with jdb.locked(job) as j:
-                                j.jstate = JState.done
+            elif db is not None and pp_util.db_has_group(db, obs_id, group_by, groups[0]):
+                groups = []
+                # if it was found in the db but is still in open jobs, then it
+                # was added by cleanup_obs and should be set to done.
+                with jdb.locked(job) as j:
+                    j.jstate = JState.done
 
             for group in groups:
                 run_list.append((obs_id, group))
@@ -311,6 +304,8 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                 verbosity=verbosity,
                 compress=compress,
                 overwrite=overwrite,
+                # groups already in the db were dropped from the run list
+                db_exist=False,
             )
         )
         futures_dict[futures[-1]] = (r[0], r[1])
