@@ -21,12 +21,7 @@ from sotodlib.core import Context
 from sotodlib.core.metadata import ManifestDb
 from pixell import enmap, enplot
 
-from sotodlib.io.ancil.pwv import (
-    params_250701,
-    _gaussian,
-    defeature_toco_250701,
-    apex_to_tocolin_250701,
-)
+from sotodlib.io.ancil.pwv import params_250701, _gaussian, defeature_toco_250701, apex_to_tocolin_250701
 
 
 class ReportDataConfig:
@@ -68,14 +63,9 @@ class ReportDataConfig:
         else:
             self.cal_targets = cal_targets
 
-        def convert_to_datetime(
-            time: Union[dt.datetime, int, float, str],
-        ) -> dt.datetime:
+        def convert_to_datetime(time: Union[dt.datetime, int, float, str]) -> dt.datetime:
             if isinstance(time, (int, float)):
-                return dt.datetime.fromtimestamp(
-                    time,
-                    tz=dt.timezone.utc,
-                )
+                return dt.datetime.fromtimestamp(time, tz=dt.timezone.utc)
 
             if isinstance(time, str):
                 time = dt.datetime.fromisoformat(time)
@@ -131,6 +121,10 @@ class ObsInfo:
     array_nep: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.float64))
     det_nep: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.float64))
 
+    num_valid_dets_by_wafer: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.float64))
+    array_nep_by_wafer: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.float64))
+    det_nep_by_wafer: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.float64))
+
     @classmethod
     def from_obsdb_entry(cls, data) -> "ObsInfo":
         get = data.get
@@ -161,7 +155,7 @@ class ObsInfo:
                 get("hwp_freq_mean")
                 if get("hwp_freq_mean") is not None
                 else np.nan
-            ),
+            )
         )
 
     def __repr__(self):
@@ -184,9 +178,9 @@ def get_apex_data(cfg: ReportDataConfig):
                 + cfg.stop_time.strftime('%Y-%m-%dT%H:%M:%S'),
             'tab_pwv': 'on',
             'shutter': 'SHUTTER_OPEN',
-            #'tab_shutter': 'on',
+            #'tab_shutter': 'on'
         },
-        timeout=30,
+        timeout=30
     )
     request.raise_for_status()
 
@@ -219,12 +213,11 @@ def get_apex_data(cfg: ReportDataConfig):
         StringIO(request.text),
         delimiter=',', skip_header=2,
         converters={0: date_converter},
-        dtype=[('dates', dt.datetime), ('pwv', float)],
+        dtype=[('dates', dt.datetime), ('pwv', float)]
     )
     data = np.atleast_1d(data)
 
-    outdata = {'timestamps':[d.timestamp() for d in data['dates']],
-               'pwv':data['pwv']}
+    outdata = {'timestamps':[d.timestamp() for d in data['dates']], 'pwv':data['pwv']}
     return outdata
 
 
@@ -245,9 +238,9 @@ def load_hkdb(cfg: ReportDataConfig) -> hkdb.HkResult:
             cfg=hk_cfg,
             start=cfg.start_time.timestamp() - cfg.buffer_time,
             end=cfg.stop_time.timestamp() + cfg.buffer_time,
-            fields=["pwv", "temp", "uv", "wind_spd", "wind_dir"],
+            fields=["pwv", "temp", "uv", "wind_spd", "wind_dir"]
         ),
-        show_pb=cfg.show_hk_pb,
+        show_pb=cfg.show_hk_pb
     )
 
     return result.data
@@ -276,10 +269,7 @@ def get_and_merge_apex_pwv(cfg: ReportDataConfig, toco_pwv=None):
 
         m = np.isfinite(times) & np.isfinite(pwv) & (pwv < 999)
         if np.any(m):
-            apex = (
-                times[m],
-                apex_to_tocolin_250701(pwv[m]),
-            )
+            apex = times[m], apex_to_tocolin_250701(pwv[m])
         else:
             apex = None
 
@@ -289,10 +279,7 @@ def get_and_merge_apex_pwv(cfg: ReportDataConfig, toco_pwv=None):
 
         m = np.isfinite(times) & np.isfinite(pwv) & (pwv > 0) & (pwv <= 3)
         if np.any(m):
-            toco_pwv = (
-                times[m],
-                defeature_toco_250701(pwv[m]),
-            )
+            toco_pwv = times[m], defeature_toco_250701(pwv[m])
         else:
             toco_pwv = None
 
@@ -307,8 +294,7 @@ def get_and_merge_apex_pwv(cfg: ReportDataConfig, toco_pwv=None):
         order = np.argsort(apex[0])
         return apex[0][order], apex[1][order]
 
-    # Prefer TOCO where TOCO provides coverage.  APEX is retained outside
-    # the TOCO time span so overlapping sources do not double-weight means.
+    # Prefer TOCO where TOCO provides coverage
     toco_order = np.argsort(toco_pwv[0])
     toco_times = np.asarray(toco_pwv[0])[toco_order]
     toco_values = np.asarray(toco_pwv[1])[toco_order]
@@ -364,56 +350,75 @@ def load_influx_data(cfg: ReportDataConfig) -> pd.DataFrame:
     return df
 
 
-def merge_influx_and_obs_list(df: pd.DataFrame, obs_list: List[ObsInfo], platform: str, noise_scale_factor: float) -> None:
-    # Only CMB obs will have preprocessing data
-    timestamps = np.array([o.start_time for o in obs_list if o.obs_subtype=='cmb'])
-    tube_slots = np.array([f"lat{o.obs_tube_slot}" if platform=="lat" else platform for o in obs_list if o.obs_subtype=='cmb'])
-    obsids = np.array([o.obs_id for o in obs_list if o.obs_subtype=='cmb'])
+def merge_influx_and_obs_list(
+    df: pd.DataFrame,
+    obs_list: List[ObsInfo],
+    platform: str,
+    noise_scale_factor: float
+) -> None:
+    """
+    Merge preprocessing summaries from InfluxDB into the ObsInfo entries.
+    """
+    # Only CMB obs will have preprocessing data.
+    timestamps = np.array([o.start_time for o in obs_list if o.obs_subtype == "cmb"])
+    tube_slots = np.array([
+        f"lat{o.obs_tube_slot}" if platform == "lat" else platform
+        for o in obs_list
+        if o.obs_subtype == "cmb"
+    ])
+    obsids = np.array([o.obs_id for o in obs_list if o.obs_subtype == "cmb"])
 
     def find_obsid(ts: float, tel_tube: str) -> Optional[str]:
         m = tube_slots == tel_tube
         if not np.any(m):
             return ""
+
         idx = np.argmin(np.abs(ts - timestamps[m]))
         if np.isclose(ts, timestamps[m][idx], atol=1e-6):
             return obsids[m][idx]
-        else:
-            return ""
+
+        return ""
 
     def det_nep_agg(nep_series, N_series):
         mask = np.isfinite(nep_series) & (nep_series > 0) & np.isfinite(N_series) & (N_series > 0)
         if not np.any(mask):
             return np.nan
+
         N = N_series[mask]
         nep = nep_series[mask]
+
         return np.sqrt(np.sum(N) / np.sum(N / nep**2))
 
     def array_nep_agg(nep_series):
         mask = np.isfinite(nep_series) & (nep_series > 0)
         if not np.any(mask):
             return np.nan
+
         nep = nep_series[mask]
+
         return 1 / np.sqrt(np.sum(1 / nep**2))
 
-    df["obs_id"] = df.apply(
-        lambda row: find_obsid(row["timestamp"], row["tel_tube"]),
-        axis=1,
-    )
+    df = df.copy()
+
+    df["obs_id"] = df.apply(lambda row: find_obsid(row["timestamp"], row["tel_tube"]), axis=1)
+
+    df = df[df["obs_id"] != ""].copy()
+
+    if len(df) == 0:
+        return
 
     det_nep_cols = [c for c in df.columns if "det_noise_" in c]
     array_nep_cols = [c for c in df.columns if "array_noise_" in c]
+
     agg_dict = {"num_valid_dets": "sum"}
 
     for c in det_nep_cols:
-        agg_dict[c] = lambda s, n= "num_valid_dets": det_nep_agg(s, df.loc[s.index, n])
+        agg_dict[c] = lambda s, n="num_valid_dets": det_nep_agg(s, df.loc[s.index, n])
 
     for c in array_nep_cols:
         agg_dict[c] = array_nep_agg
 
-    totals = (
-        df.groupby(["obs_id", "bandpass"], as_index=False)
-          .agg(agg_dict)
-    )
+    totals = df.groupby(["obs_id", "bandpass"], as_index=False).agg(agg_dict)
 
     totals_dict = {}
 
@@ -421,59 +426,117 @@ def merge_influx_and_obs_list(df: pd.DataFrame, obs_list: List[ObsInfo], platfor
         band_dict = {}
 
         for row in g.itertuples(index=False):
-            band = getattr(row, "bandpass")
-            band_dict[band] = {
-                c: getattr(row, c)
-                for c in agg_dict.keys()
-            }
+            band = str(getattr(row, "bandpass"))
+
+            if band == "NC":
+                continue
+
+            band_dict[band] = {c: getattr(row, c) for c in agg_dict.keys()}
 
         totals_dict[obs_id] = band_dict
 
     obs_lookup = {o.obs_id: o for o in obs_list}
 
     for obs_id, band_totals in totals_dict.items():
-        band_totals.pop("NC", None)
+        if obs_id not in obs_lookup:
+            continue
 
-        if not obs_id:
+        if not band_totals:
             continue
 
         obs_entry = obs_lookup[obs_id]
 
-        det_dtype = [(band, "i4") for band in band_totals]
-        det_row = tuple(vals["num_valid_dets"] for vals in band_totals.values())
+        bands = sorted(band_totals.keys())
+
+        det_dtype = [(band, "i4") for band in bands]
+        det_row = tuple(int(band_totals[band]["num_valid_dets"]) for band in bands)
+
         obs_entry.num_valid_dets = np.array([det_row], dtype=det_dtype)
 
-        for key, attr_name in zip(
-            ["array_noise_", "det_noise_"],
-            ["array_nep", "det_nep"],
-        ):
-
+        for key, attr_name in zip(["array_noise_", "det_noise_"], ["array_nep", "det_nep"]):
             nep_dtype = []
             nep_row = []
 
-            for band, vals in band_totals.items():
+            for band in bands:
+                vals = band_totals[band]
 
-                band_keys = sorted(
-                    k for k in vals
-                    if k.startswith(key)
-                )
+                band_keys = sorted(k for k in vals if k.startswith(key))
 
-                nep_dtype.append(
-                    (band, [(k, "f8") for k in band_keys])
-                )
+                nep_dtype.append((band, [(k, "f8") for k in band_keys]))
 
-                nep_row.append(
-                    tuple(
-                        noise_scale_factor * vals[k]
-                        for k in band_keys
-                    )
-                )
+                nep_row.append(tuple(noise_scale_factor * vals[k] for k in band_keys))
 
-            setattr(
-                obs_entry,
-                attr_name,
-                np.array([tuple(nep_row)], dtype=nep_dtype),
-            )
+            setattr(obs_entry, attr_name, np.array([tuple(nep_row)], dtype=nep_dtype))
+
+    wafer_totals = df.groupby(["obs_id", "wafer_slot", "bandpass"], as_index=False).agg(agg_dict)
+
+    for obs_id, obs_group in wafer_totals.groupby("obs_id"):
+        if obs_id not in obs_lookup:
+            continue
+
+        obs_entry = obs_lookup[obs_id]
+
+        wafer_data = {}
+
+        for wafer, wafer_group in obs_group.groupby("wafer_slot"):
+            wafer = str(wafer)
+
+            band_data = {}
+
+            for row in wafer_group.itertuples(index=False):
+                band = str(getattr(row, "bandpass"))
+
+                if band == "NC":
+                    continue
+
+                band_data[band] = {c: getattr(row, c) for c in agg_dict.keys()}
+
+            if band_data:
+                wafer_data[wafer] = band_data
+
+        if not wafer_data:
+            continue
+
+        wafers = sorted(wafer_data.keys())
+
+        # Number of valid detectors / yield proxy.
+        wafer_det_dtype = []
+        wafer_det_row = []
+
+        for wafer in wafers:
+            bands = sorted(wafer_data[wafer].keys())
+
+            wafer_det_dtype.append((wafer, [(band, "i4") for band in bands]))
+
+            wafer_det_row.append(tuple(int(wafer_data[wafer][band]["num_valid_dets"]) for band in bands))
+
+        obs_entry.num_valid_dets_by_wafer = np.array([tuple(wafer_det_row)], dtype=wafer_det_dtype)
+
+        # Array and detector noise, retaining wafer + bandpass.
+        for key, attr_name in zip(["array_noise_", "det_noise_"], ["array_nep_by_wafer", "det_nep_by_wafer"]):
+            wafer_nep_dtype = []
+            wafer_nep_row = []
+
+            for wafer in wafers:
+                bands = sorted(wafer_data[wafer].keys())
+
+                band_dtype = []
+                band_row = []
+
+                for band in bands:
+                    vals = wafer_data[wafer][band]
+
+                    band_keys = sorted(k for k in vals if k.startswith(key))
+
+                    band_dtype.append((band, [(k, "f8") for k in band_keys]))
+
+                    band_row.append(tuple(noise_scale_factor * vals[k] for k in band_keys))
+
+                wafer_nep_dtype.append((wafer, band_dtype))
+
+                wafer_nep_row.append(tuple(band_row))
+
+            setattr(obs_entry, attr_name, np.array([tuple(wafer_nep_row)], dtype=wafer_nep_dtype))
 
 
 def populate_hkdb_fields(hkdb_data, pwv, obs_list, cfg: ReportDataConfig):
@@ -486,7 +549,7 @@ def populate_hkdb_fields(hkdb_data, pwv, obs_list, cfg: ReportDataConfig):
         "uv": ("env-vantage.weather_data.UV", None),
         "wind_speed": ("env-vantage.weather_data.wind_speed", None),
         "wind_dir": ("env-vantage.weather_data.wind_dir", None),
-        "pwv": (None, lambda v: (-0.1 < v) & (v < 4.0)),
+        "pwv": (None, lambda v: (-0.1 < v) & (v < 4.0))
     }
 
     def compute_timeseries(times, values, obs):
@@ -564,10 +627,7 @@ class Footprint:
         group.attrs["wafer"] = self.wafer
         group.attrs["source"] = self.source
         group.attrs["count"] = self.count
-        group.create_dataset(
-            "obsids",
-            data=np.asarray(self.obsids, dtype=h5py.string_dtype(encoding="utf-8")),
-        )
+        group.create_dataset("obsids", data=np.asarray(self.obsids, dtype=h5py.string_dtype(encoding="utf-8")))
 
     @classmethod
     def from_h5(cls, group: h5py.Group) -> "Footprint":
@@ -586,12 +646,7 @@ class Footprint:
                 obs_id = obs_id.decode("utf-8")
             obsids.append(str(obs_id))
 
-        return cls(
-            wafer=str(wafer),
-            source=str(source),
-            count=int(group.attrs["count"]),
-            obsids=obsids,
-        )
+        return cls(wafer=str(wafer), source=str(source), count=int(group.attrs["count"]), obsids=obsids)
 
 
 @dataclass
@@ -661,10 +716,7 @@ class ReportData:
             hkdb_data = None
 
         # Toco PWV
-        if (
-            hkdb_data is not None and
-            "env-radiometer-class.pwvs.pwv" in hkdb_data.keys()
-        ):
+        if (hkdb_data is not None and "env-radiometer-class.pwvs.pwv" in hkdb_data.keys()):
             toco_pwv = hkdb_data["env-radiometer-class.pwvs.pwv"]
         else:
             toco_pwv = None
@@ -684,9 +736,7 @@ class ReportData:
         # Get hkdb params for each obs
         populate_hkdb_fields(hkdb_data, pwv, obs_list, cfg)
 
-        data: "ReportData" = cls(
-            cfg=cfg, obs_list=obs_list, pwv=pwv, longterm_obs_df=longterm_obs_df
-        )
+        data: "ReportData" = cls(cfg=cfg, obs_list=obs_list, pwv=pwv, longterm_obs_df=longterm_obs_df)
 
         if cfg.load_source_footprints:
             cfg.logger.info("Loading Source Footprints")
@@ -707,10 +757,7 @@ class ReportData:
                 if isinstance(value, np.generic):
                     return value.item()
                 if isinstance(value, dict):
-                    return {
-                        str(k): make_jsonable(v)
-                        for k, v in value.items()
-                    }
+                    return {str(k): make_jsonable(v) for k, v in value.items()}
                 if isinstance(value, (list, tuple)):
                     return [make_jsonable(v) for v in value]
                 if value is None or isinstance(value, (str, int, float, bool)):
@@ -722,28 +769,14 @@ class ReportData:
                     dataclass_fields = None
 
                 if dataclass_fields is not None:
-                    return {
-                        f.name: make_jsonable(getattr(value, f.name))
-                        for f in dataclass_fields
-                    }
+                    return {f.name: make_jsonable(getattr(value, f.name)) for f in dataclass_fields}
 
                 if hasattr(value, "__dict__"):
-                    return {
-                        k: make_jsonable(v)
-                        for k, v in vars(value).items()
-                        if not k.startswith("_")
-                    }
+                    return {k: make_jsonable(v) for k, v in vars(value).items() if not k.startswith("_")}
 
-                raise TypeError(
-                    f"Config value of type {type(value).__name__} "
-                    "cannot be serialized to JSON"
-                )
+                raise TypeError(f"Config value of type {type(value).__name__} " "cannot be serialized to JSON")
 
-            d = {
-                k: make_jsonable(v)
-                for k, v in self.cfg.__dict__.items()
-                if k != "logger"
-            }
+            d = {k: make_jsonable(v) for k, v in self.cfg.__dict__.items() if k != "logger"}
 
             try:
                 cfg_json = json.dumps(d)
@@ -834,18 +867,11 @@ class ReportData:
                 obsids_list = [o.decode().split(',') for o in fp_grp['obsids'][()]]
 
                 for wafer, source, count, obsids in zip(wafers, sources, counts, obsids_list):
-                    fps.append(Footprint(
-                        wafer=wafer, source=source, count=count, obsids=obsids
-                    ))
+                    fps.append(Footprint(wafer=wafer, source=source, count=count, obsids=obsids))
             else:
                 fps = None
 
-        return cls(
-            cfg=cfg,
-            obs_list=obs_list,
-            pwv=pwv,
-            source_footprints=fps,
-        )
+        return cls(cfg=cfg, obs_list=obs_list, pwv=pwv, source_footprints=fps)
 
 
 def get_source_footprints(d: ReportData) -> List[Footprint]:
@@ -873,9 +899,6 @@ def get_source_footprints(d: ReportData) -> List[Footprint]:
 
     for wafer, sources in coverage_data.items():
         for source, info in sources.items():
-            fps.append(Footprint(wafer=wafer,
-                                 source=source,
-                                 count=info['count'],
-                                 obsids=sorted(info['obsids'])))
+            fps.append(Footprint(wafer=wafer, source=source, count=info['count'], obsids=sorted(info['obsids'])))
 
     return fps
