@@ -301,31 +301,6 @@ an obs_id and a G3tSmurf instance and return paths or file lists.
 .. autofunction:: sotodlib.io.g3tsmurf_utils.get_obs_outputs 
 .. autofunction:: sotodlib.io.g3tsmurf_utils.get_obs_plots
 
-
-Usage with Context
-------------------
-
-The G3tSmurf database can be used with the larger `sotodlib` Context system.
-In this setup, the main G3tSmurf database is both the ObsFileDb and the ObsDb.
-
-A minimal example context yaml file is::
-
-    tags:
-        g3tsmurf_dir: '/path/to/things/smurf_context'
-
-    obsfiledb: '{g3tsmurf_dir}/g3t_smurf_db.db'
-    obsdb: '{g3tsmurf_dir}/g3t_smurf_db.db'
-
-    imports:
-    - sotodlib.io.load_smurf
-
-    context_hooks: 'obs_detdb_load'
-
-    obs_loader_type: 'g3tsmurf'
-
-    #metadata:
-  
-
 SmurfStatus
 -----------
 
