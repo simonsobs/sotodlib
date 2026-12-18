@@ -9,8 +9,8 @@ import h5py
 import traceback
 import inspect
 from pathlib import Path
-import re
 from collections.abc import Mapping
+from sqlalchemy.exc import SQLAlchemyError
 from tqdm import tqdm
 from sotodlib.hwp import hwp_angle_model
 from sotodlib.coords import pointing_model
@@ -19,7 +19,6 @@ from sotodlib.coords import demod as demod_mm
 from sotodlib.tod_ops import t2pleakage
 from sotodlib.core.flagman import has_any_cuts
 from sotodlib.site_pipeline.jobdb import JState, JobLockedError
-from sotodlib.core.util import H5ContextManager
 
 from .. import core
 from . import Pipeline
@@ -122,6 +121,79 @@ def update_jobdb(jdb, updates):
                     tag.value = update["error"]
 
 
+def group_tags(obs_id, group_by, group):
+    """JobDB tags of a preprocessing group, without the error tag."""
+    tags = {'obs:obs_id': obs_id}
+    tags.update({f'dets:{gb}': g for gb, g in zip(group_by, group)})
+    return tags
+
+
+def jobs_by_tags(jobs):
+    """Map the tags of each job, without the error tag, to the job.
+
+    Look up a group with ``frozenset(group_tags(...).items())``.
+    """
+    return {frozenset((k, v) for k, v in j.tags.items() if k != 'error'): j
+            for j in jobs}
+
+
+def try_update_jobdb(jdb, updates, logger):
+    """Call ``update_jobdb``, but log database errors instead of raising them.
+
+    ``updates`` is emptied on success and left as is on failure, so that the
+    next call retries it.
+    """
+    if not updates:
+        return
+    try:
+        update_jobdb(jdb, updates)
+    except (SQLAlchemyError, JobLockedError):
+        logger.exception(f"Could not save {len(updates)} JobDB updates. "
+                         "Will retry with the next batch, if there is one.")
+    else:
+        updates.clear()
+
+
+def is_failure(errors):
+    """Whether the errors of a preprocessing task mean that it failed."""
+    return errors[0] not in (None, PreprocessErrors.LoadSuccess)
+
+
+def future_result(future, n_outputs, logger, obs_id, group):
+    """Return the result of a preprocessing task as ``(out_dicts, errors)``.
+
+    ``out_dicts`` holds the ``n_outputs`` output dicts that the task returned
+    before its errors. A task that raised counts as an ``ExecutorFutureError``,
+    with no outputs.
+    """
+    try:
+        *out_dicts, errors = future.result()
+    except Exception as e:
+        errmsg, tb = PreprocessErrors.get_errors(e)
+        logger.error(f"Executor Future Result Error for {obs_id}: {group}:\n{errmsg}\n{tb}")
+        return [None] * n_outputs, (PreprocessErrors.ExecutorFutureError, errmsg, tb)
+    if not is_failure(errors):
+        logger.info(f"{obs_id}: {group} extracted successfully")
+    return out_dicts, errors
+
+
+def make_job_updates(job_maps, obs_id, group_by, group, errors):
+    """Return the JobDB updates for the result of a group.
+
+    ``job_maps`` holds one ``jobs_by_tags`` map per job class to update. Groups
+    without a job in a map are skipped: a done job rerun without overwrite has
+    no open job.
+    """
+    key = frozenset(group_tags(obs_id, group_by, group).items())
+    failed = is_failure(errors)
+    return [
+        {"job": job,
+         "error": errors[0] if failed else None,
+         "jstate": JState.failed if failed else JState.done}
+        for job in (m.get(key) for m in job_maps) if job is not None
+    ]
+
+
 def summarize_preprocess_errors(obs_errors, run_list, raise_error=False):
     """Count up number of failed preprocess groups and obs_ids."""
     n_obs_fail = 0
@@ -218,20 +290,13 @@ def filter_preproc_runlist_by_jobdb(jdb, jclass, db, run_list, group_by,
     done = 0
 
     existing_jobs = jdb.get_jobs(jclass)
-    tags_to_job = {
-        frozenset({k: v for k, v in j.tags.items() if k != 'error'}.items()): j
-        for j in existing_jobs
-    }
+    tags_to_job = jobs_by_tags(existing_jobs)
 
     new_jobs = []
     for r in tqdm(run_list, total=len(run_list),
                  desc="filtering by jobdb"):
-        tags = {}
-        tags["obs:obs_id"] = r[0]
-        for gb, g in zip(group_by, r[1]):
-            tags['dets:' + gb] = g
-
-        job = tags_to_job.get(frozenset(tags.items()), None)
+        tags = group_tags(r[0], group_by, r[1])
+        job = tags_to_job.get(frozenset(tags.items()))
         if not job:
             tags["error"] = None
             new_jobs.append(jdb.create_job(jclass, tags=tags, commit=False,
@@ -1135,54 +1200,7 @@ def find_db(obs_id, configs, dets, context=None, logger=None):
     return dbexist
 
 
-def cleanup_archive(configs, logger=None):
-    """This function finds the final preprocess archive file and deletes any
-    datasets that are not found in the preprocess database.  This helps avoid
-    cases where the database writing was interrupted in a previous run.
-
-    Arguments
-    ----------
-    configs : str or dict
-        Filepath or dictionary containing the preprocess configuration file.
-    logger : PythonLogger
-        Optional. Logger object or None will generate a new one.
-    """
-
-    if type(configs) == str:
-        configs = yaml.safe_load(open(configs, "r"))
-
-    if logger is None:
-        logger = init_logger("preprocess")
-
-    if os.path.exists(configs['archive']['index']):
-        db = core.metadata.ManifestDb(configs['archive']['index'])
-
-        basename = os.path.splitext(os.path.basename(configs["archive"]["policy"]["filename"]))[0]
-
-        # remove datasets from last archive file if they are not in db
-        archive_files = list(
-            Path(os.path.dirname(configs["archive"]["policy"]["filename"])).rglob(f"{basename}*.h5")
-        )
-        pattern = re.compile(r"\d+")
-        archive_files = [p for p in archive_files if pattern.findall(p.stem)]
-
-        if archive_files:
-            latest_file = max([(int(pattern.findall(p.stem)[-1]), p)
-                               for p in archive_files if pattern.findall(p.stem)],
-                              key=lambda t: t[0])[1]
-
-            db_datasets = [d['dataset'] for d in db.inspect()]
-            with H5ContextManager(latest_file, mode="r+") as f:
-                keys = list(f.keys())
-                for key in keys:
-                    if key not in db_datasets:
-                        logger.debug(f"{key} not found in db. deleting it from {latest_file}.")
-                        del f[key]
-
-        db.conn.close()
-
-
-def get_preproc_group_out_dict(obs_id, configs, dets, context=None, subdir='temp'):
+def get_preproc_group_out_dict(obs_id, configs, dets, subdir='temp'):
     """This function returns a dictionary containing the data destination filename
     and the values to populate the manifest db.
 
@@ -1195,8 +1213,6 @@ def get_preproc_group_out_dict(obs_id, configs, dets, context=None, subdir='temp
     dets : dict
         Dictionary specifying which detectors/wafers to load see
         ``Context.obsdb.get_obs``.
-    context : core.Context
-        Optional. Context object used for data loading/querying.
     subdir : str
         Optional. Subdirectory to save the output files into.  If it does not
         exist, it is created.
@@ -1210,8 +1226,6 @@ def get_preproc_group_out_dict(obs_id, configs, dets, context=None, subdir='temp
 
     if type(configs) == str:
         configs = yaml.safe_load(open(configs, "r"))
-    if context is None:
-        context = core.Context(configs["context_file"])
 
     cur_groups = [list(np.fromiter(dets.values(), dtype='<U32'))]
     group_by = np.atleast_1d(configs['subobs'].get('use', 'detset'))
@@ -1241,128 +1255,17 @@ def get_preproc_group_out_dict(obs_id, configs, dets, context=None, subdir='temp
     return outputs
 
 
-def save_group_and_cleanup(obs_id, configs, context=None, subdir='temp',
-                           logger=None, remove=False):
-    """This function checks if any temporary files exist from a preprocessing
-     run and will either add them to the config policy file and create an entry
-     in the manifest db by calling ``cleanup_mandb``.  If the file exists but
-     cannot be opened or if remove is True, the file will be deleted. Remove
-     is intended to be to allow for overwrite=True in ``preprocess_tod.py``
-     and ``multilayer_preprocess_tod.py``.
-
-    Arguments
-    ----------
-    obs_id : str
-        Obs id to process or load
-    configs : str or dict
-        Filepath or dictionary containing the preprocess configuration file.
-    context : core.Context
-        Optional. Context object used for data loading/querying.
-    subdir : str
-        Optional. Subdirectory to save the output files into.
-        If it does not exist, it is created.
-    logger : PythonLogger
-        Optional. Logger object or None will generate a new one.
-    remove : bool
-        Optional. Default is False. Whether to remove a file if found.
-        Used when ``overwrite`` is True in driving functions.
-
-    Returns
-    -------
-    errors : tuple
-        Error from get_groups.
+def _save_group(aman, out_dict, compression, encodings):
+    """Save a per-group file. It only gets its final name when complete, so that a
+    file left by an interrupted run can be trusted.
     """
-
-    if logger is None:
-        logger = init_logger("preprocess")
-
-    if type(configs) == str:
-        configs = yaml.safe_load(open(configs, "r"))
-
-    if context is None:
-        context = core.Context(configs["context_file"])
-
-    group_by, groups, errors = get_groups(obs_id, configs)
-
-    all_groups = groups.copy()
-    for g in all_groups:
-        if 'wafer.bandpass' in group_by:
-            if 'NC' in g:
-                groups.remove(g)
-                continue
-
-    for g in groups:
-        dets = {gb:gg for gb, gg in zip(group_by, g)}
-        outputs_grp = get_preproc_group_out_dict(obs_id, configs,
-                                                 dets, subdir=subdir)
-
-        if os.path.exists(outputs_grp['temp_file']):
-            try:
-                if not remove:
-                    cleanup_mandb(outputs_grp, (obs_id, g),
-                                  (None, None, None), configs, logger)
-                else:
-                    # if we're overwriting, remove file so it will re-run
-                    os.remove(outputs_grp['temp_file'])
-            except OSError as e:
-                # remove if it can't be opened
-                os.remove(outputs_grp['temp_file'])
-            except Exception as e:
-                err_str = str(e)
-
-                if "destination object already exists" in err_str:
-                    # remove temp file it was copied but not deleted
-                    os.remove(outputs_grp['temp_file'])
-                else:
-                    errmsg = f"{type(e).__name__}: {e}"
-                    tb = ''.join(traceback.format_tb(e.__traceback__))
-                    logger.error(
-                        f"save_group_and_cleanup failed for {outputs_grp['temp_file']}:\n{errmsg}\n{tb}"
-                    )
-                    raise
-    return errors
-
-
-def cleanup_obs(obs_id, policy_dir, errlog, configs, context=None,
-                subdir='temp', remove=False):
-    """For a given obs id, this function will search the policy_dir directory
-    if it exists for any files with that obsnum in their filename. If any are
-    found, it will run save_group_and_cleanup for that obs id.
-
-    Arguments
-    ---------
-    obs_id : str
-        Obs id to check and clean up
-    policy_dir : str
-        Directory to temp per-group output files
-    errlog : str
-        Filepath to error logging file.
-    configs : str or dict
-        Filepath or dictionary containing the preprocess configuration file.
-    context : core.Context
-        Optional. Context object used for data loading/querying.
-    subdir : str
-        Optional. Subdirectory to save the output files into.
-    remove : bool
-        Optional. Default is False. Whether to remove a file if found.
-        Used when ``overwrite`` is True in driving functions.
-    """
-
-    if os.path.exists(policy_dir):
-        found = False
-        for f in os.listdir(policy_dir):
-            if obs_id in f:
-                found = True
-                break
-
-        if found:
-            errors = save_group_and_cleanup(obs_id, configs, context,
-                                           subdir=subdir, remove=remove)
-
-            if errors[0] is not None:
-                with open(errlog, 'a') as f:
-                    f.write(f"{time.time()}, {obs_id}, n/a', {errors[0]}\n")
-                    f.write("\t" + (errors[1] or "") + (errors[2] or "") + "\n")
+    temp_file = out_dict['temp_file']
+    partial_file = temp_file + '.tmp'
+    if os.path.exists(partial_file):
+        os.remove(partial_file)
+    aman.save(partial_file, out_dict['db_data']['dataset'],
+              compression=compression, encodings=encodings)
+    os.replace(partial_file, temp_file)
 
 
 def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
@@ -1382,10 +1285,9 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
     the configs are run and if save_proc_aman is True, the outputs are written to a
     unique h5 file. Any errors, the info to populate the database, the file path of
     the h5 file, and the process tod are returned from this function. Processed axis
-    managers can be written to an archive and database by using cleanup_mandb
-    (or setting save_archive to True) which consumes all of the outputs
-    (except the processed tod), writes to the database, and moves the multiple h5
-    files into fewer h5 files (each <= 10 GB).
+    managers can be written to an archive and database with
+    ``sotodlib.preprocess.archive.PreprocessArchive``, which moves many per-group h5
+    files into fewer h5 files, or by setting save_archive to True.
 
     Arguments
     ---------
@@ -1585,11 +1487,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             encodings = {}
             if compress is not None:
                 _get_aman_encodings(encodings, proc_aman)
-            proc_aman.save(out_dict_init['temp_file'],
-                           out_dict_init['db_data']['dataset'],
-                           compression=compress,
-                           encodings=encodings,
-                           overwrite=overwrite)
+            _save_group(proc_aman, out_dict_init, compress, encodings)
             if save_archive:
                 logger.info(f"Adding result to init db for {obs_id}: {group}")
                 cleanup_mandb(out_dict_init, (obs_id, group), (None, None, None),
@@ -1654,11 +1552,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             encodings = {}
             if compress is not None:
                 _get_aman_encodings(encodings, proc_aman)
-            proc_aman.save(out_dict_proc['temp_file'],
-                           out_dict_proc['db_data']['dataset'],
-                           compression=compress,
-                           encodings=encodings,
-                           overwrite=overwrite)
+            _save_group(proc_aman, out_dict_proc, compress, encodings)
             if save_archive:
                 logger.info(f"Adding result to proc db for {obs_id}: {group}")
                 cleanup_mandb(out_dict_proc, (obs_id, group), (None, None, None),
@@ -1685,105 +1579,64 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
     return aman, out_dict_init, out_dict_proc, (None, None, None)
 
 
-def cleanup_mandb(out_dict, out_meta, errors, configs, logger=None, overwrite=False, db_manager=None):
-    """Function to update the manifest db when data is collected from the
-    ``preproc_or_load_group`` function. If used in an mpi framework this
-    function is expected to be run from rank 0 after a ``comm.gather``.
-    See the ``preproc_or_load_group`` docstring for the varying expected
-    values of ``errors`` and the associated ``out_dict``. This function will
-    either:
-
-    1) Update the ManifestDb sqlite file and move the h5 archive from its
-    temporary location to its permanent path if errors[0] is ``None``, out_dict
-    is not``None``. Deletes the temporary h5 file.
-
-    2) Return nothing if errors[0] is ``PreprocessErrors.LoadSuccess`` or both it
-    and out_dict are None.
-
-    3) Otherwise, update the error log.
+def log_preprocess_error(errors, out_meta, configs):
+    """Append an error to the error log next to the preprocess db.
 
     Arguments
     ---------
     errors : tuple
-         A tuple containing the error from PreprocessError, an error message,
-        and the traceback. Each will be None if preproc_or_load_group finished
-        successfully.
+        A tuple containing the error from PreprocessError, an error message,
+        and the traceback.
     out_meta : tuple
         The tuple (obs_id, group).
-    outputs : dict
+    configs : dict
+        Preprocessing configuration dictionary.
+    """
+    folder = os.path.dirname(os.path.abspath(configs['archive']['index']))
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, 'errlog.txt'), 'a') as f:
+        f.write(f"{time.time()}, {out_meta[0]}, {out_meta[1]}, {errors[0]}\n")
+        f.write("\t" + (errors[1] or "") + (errors[2] or "") + "\n")
+
+
+def cleanup_mandb(out_dict, out_meta, errors, configs, logger=None, overwrite=False):
+    """Save the output of a single ``preproc_or_load_group`` call, or log its error.
+
+    This opens the archive for each call, and raises ``ArchiveBusyError`` if another
+    process is writing to it. To save many results use
+    ``sotodlib.preprocess.archive.PreprocessArchive``.
+
+    Arguments
+    ---------
+    out_dict : dict or None
         Dictionary including entries for the temporary h5 filename
         ('temp_file') and the obs_id group metadata and db entry (db_data).
-        See save_group for more info.
+    out_meta : tuple
+        The tuple (obs_id, group).
+    errors : tuple
+        A tuple containing the error from PreprocessError, an error message,
+        and the traceback. Each will be None if preproc_or_load_group finished
+        successfully.
     configs : dict
         Preprocessing configuration dictionary.
     logger : PythonLogger
         Optional.  Python logger.
     overwrite : bool
-        Optional. Delete the entry in the archive file if it exists and
-        replace it with the new entry.
-    db_manager : DbBatchManager, optional
-        External database batch manager for optimized operations.
-        If provided, uses the manager instead of creating individual connections.
+        Optional. Whether to replace an existing entry for this group. If False
+        the existing entry is kept and the new result is deleted.
     """
-
-    if logger is None:
-        logger = init_logger("preprocess")
+    # imported here because archive.py uses this module
+    from .archive import PreprocessArchive
 
     if out_dict is not None and os.path.isfile(out_dict['temp_file']):
-        obs_id, group = out_meta
-        logger.info(f"Adding future result to db for {obs_id}: {group}")
-
-        # Expects archive policy filename to be <path>/<filename>.h5 and then this adds
-        # <path>/<filename>_<xxx>.h5 where xxx is a number that increments up from 0
-        # whenever the file size exceeds 10 GB.
-        nfile = 0
-        folder = os.path.dirname(configs['archive']['policy']['filename'])
-        basename = os.path.splitext(configs['archive']['policy']['filename'])[0]
-        dest_file = basename + '_' + str(nfile).zfill(3) + '.h5'
-        if os.path.isabs(folder) and not(os.path.exists(folder)):
-            os.makedirs(folder)
-        while os.path.exists(dest_file) and os.path.getsize(dest_file) > 10e9:
-            nfile += 1
-            dest_file = basename + '_' + str(nfile).zfill(3) + '.h5'
-        group_by = [k.split(':')[-1] for k in out_dict['db_data'].keys() if 'dets' in k]
-        h5_path = os.path.relpath(dest_file,
-                                  start=os.path.dirname(configs['archive']['index']))
-
-        src_file = out_dict['temp_file']
-
-        with H5ContextManager(dest_file, mode='a') as f_dest:
-            with H5ContextManager(src_file, mode='r') as f_src:
-                for dts in f_src.keys():
-                    # If the dataset or group already exists, delete it to overwrite
-                    if overwrite and dts in f_dest:
-                        del f_dest[dts]
-                    f_src.copy(f_src[f'{dts}'], f_dest, f'{dts}')
-
-        if db_manager is not None:
-            # Use the batch manager
-            db_manager.add_entry(out_dict['db_data'], h5_path, replace=overwrite)
-        else:
-            # Use the original approach for backward compatibility
-            db = get_preprocess_db(configs, group_by, logger)
-            if len(db.inspect(out_dict['db_data'])) == 0 or overwrite:
-                db.add_entry(out_dict['db_data'], h5_path, replace=overwrite)
-            # make sure we close the db each time
-            db.conn.close()
-
-        os.remove(src_file)
-    elif (
-        errors[0] == PreprocessErrors.LoadSuccess or
-        (errors[0] is None and out_dict is None)
-    ):
-        return
-    else:
-        folder = os.path.dirname(configs['archive']['index'])
-        if not(os.path.exists(folder)):
-            os.makedirs(folder)
-        errlog = os.path.join(folder, 'errlog.txt')
-        with open(errlog, 'a') as f:
-            f.write(f"{time.time()}, {out_meta[0]}, {out_meta[1]}, {errors[0]}\n")
-            f.write("\t" + (errors[1] or "") + (errors[2] or "") + "\n")
+        group_by = [k.split(':')[-1] for k in out_dict['db_data'] if 'dets' in k]
+        with PreprocessArchive(configs, group_by, logger=logger) as archive:
+            if archive.has(*out_meta) and not overwrite:
+                os.remove(out_dict['temp_file'])
+            else:
+                archive.add(out_dict)
+    elif errors[0] not in (None, PreprocessErrors.LoadSuccess):
+        log_preprocess_error(errors, out_meta, configs)
 
 
 def get_pcfg_check_aman(pipe):

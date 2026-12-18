@@ -2,6 +2,9 @@ import logging
 import os
 import tempfile
 import unittest
+from unittest import mock
+
+from sqlalchemy.exc import OperationalError
 
 from sotodlib.preprocess import preprocess_util
 from sotodlib.site_pipeline import jobdb
@@ -108,6 +111,62 @@ class TestPreprocessJobDb(unittest.TestCase):
             result = manager.get_jobs(jclass="init")
             self.assertTrue(all(job.jstate == jobdb.JState.done for job in result))
             self.assertTrue(all(job.lock is None for job in result))
+
+    def test_failed_update_is_retried(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            manager = jobdb.JobManager(
+                sqlite_file=os.path.join(tempdir, "jobs.sqlite")
+            )
+            job = manager.create_job("init", {"obs:obs_id": "0", "error": None})
+            updates = [{"job": job, "jstate": jobdb.JState.done, "error": None}]
+            logger = logging.getLogger("test")
+
+            error = OperationalError("commit", {}, Exception("disk I/O error"))
+            with mock.patch.object(manager, "unlock", side_effect=error), \
+                 self.assertLogs(logger, "ERROR"):
+                preprocess_util.try_update_jobdb(manager, updates, logger)
+            self.assertEqual(len(updates), 1)
+            self.assertIsNotNone(manager.get_jobs()[0].lock)
+
+            preprocess_util.try_update_jobdb(manager, updates, logger)
+            self.assertEqual(updates, [])
+            result = manager.get_jobs()[0]
+            self.assertEqual(result.jstate, jobdb.JState.done)
+            self.assertIsNone(result.lock)
+
+    def test_result_helpers(self):
+        from concurrent.futures import Future
+        logger = logging.getLogger("test")
+        manager = jobdb.JobManager(sqlite_file=":memory:")
+        job = manager.create_job(
+            "init", {"obs:obs_id": "obs0", "dets:ws": "ws0", "error": None})
+        job_maps = [preprocess_util.jobs_by_tags([job])]
+
+        ok = Future()
+        ok.set_result(({"a": 1}, (None, None, None)))
+        out_dicts, errors = preprocess_util.future_result(ok, 1, logger, "obs0", ["ws0"])
+        self.assertEqual(out_dicts, [{"a": 1}])
+        updates = preprocess_util.make_job_updates(
+            job_maps, "obs0", ["ws"], ["ws0"], errors)
+        self.assertEqual([(u["job"].id, u["jstate"], u["error"]) for u in updates],
+                         [(job.id, jobdb.JState.done, None)])
+
+        raised = Future()
+        raised.set_exception(RuntimeError("worker died"))
+        with self.assertLogs(logger, "ERROR"):
+            out_dicts, errors = preprocess_util.future_result(
+                raised, 2, logger, "obs0", ["ws0"])
+        self.assertEqual(out_dicts, [None, None])
+        self.assertEqual(errors[0], preprocess_util.PreprocessErrors.ExecutorFutureError)
+        updates = preprocess_util.make_job_updates(
+            job_maps, "obs0", ["ws"], ["ws0"], errors)
+        self.assertEqual(updates[0]["jstate"], jobdb.JState.failed)
+
+        # no job for this group, or no jobdb at all
+        self.assertEqual(preprocess_util.make_job_updates(
+            job_maps, "obs1", ["ws"], ["ws0"], errors), [])
+        self.assertEqual(preprocess_util.make_job_updates(
+            [], "obs0", ["ws"], ["ws0"], errors), [])
 
 
 if __name__ == "__main__":

@@ -64,14 +64,14 @@ Running for the first time vs. re-running against an existing archive
 The ``archive`` config key names two things together: ``archive.index``, a
 ManifestDb sqlite file keyed on ``obs_id`` plus the ``subobs.use`` grouping
 fields (e.g. detset, or ``["wafer_slot", "wafer.bandpass"]``), and
-``archive.policy.filename``, the HDF5 file the actual ``proc_aman`` results
-are written into. Together these are "the archive" for a given config.
+``archive.policy.filename``, the base name of the numbered HDF5 files the actual
+``proc_aman`` results are written into. Together these are "the archive" for a given config.
 
 - **First run**: ``archive.index`` doesn't exist yet, so
   :func:`sotodlib.preprocess.preprocess_util.get_preprocess_db` creates a new,
   empty ManifestDb there. Every obs_id/group the query returns is processed
   from scratch -- each pipeline step's ``calc_and_save`` runs, and the results
-  are written into the archive as they complete.
+  are added to the archive in batches.
 - **Re-running**: if ``archive.index`` already exists, ``preprocess_tod``
   inspects it first and drops any obs_id/group already present in the archive
   from the run list, so a second invocation over the same (or an overlapping)
@@ -85,6 +85,18 @@ are written into. Together these are "the archive" for a given config.
   is skipped and only ``process()`` re-runs on top of the already-computed
   products -- e.g. reapplying a filter fit on real data to a signal-only sim
   without redoing the fit.
+- **Batches**: results are published every ``archive.batch_size`` groups (default
+  50). Each batch is written to a new numbered file, e.g. ``preprocess_archive_000.h5``,
+  and the index is then replaced in one step, so both can be read during a run.
+  A larger batch size gives fewer files, but results take longer to appear.
+  ``multilayer_preprocess_tod`` uses the value from the proc config for both layers.
+- **Interrupted runs**: finished groups that were not published yet are kept in
+  ``temp`` (or ``temp_proc``) next to the archive, and added by the next run that
+  includes them, or deleted if it uses ``--overwrite``.
+- **One writer**: only one job can write to an archive at a time. A second
+  preprocessing job stops with ``ArchiveBusyError``, while a mapmaker continues and
+  leaves its results in ``temp`` (or ``temp_proc``) for a later run. The
+  ``<index>.lock`` file stays after the job ends and is harmless.
 
 Preprocessing job tracking (``jobdb``)
 ::::::::::::::::::::::::::::::::::::::
@@ -92,6 +104,8 @@ Preprocessing job tracking (``jobdb``)
 Preprocessing configs can optionally include a top-level ``jobdb`` key giving
 the path to a SQLite database that tracks the state (``open``/``done``/
 ``failed``) of each preprocessing job (an obs_id + group combination).
+A job is marked ``done`` once its batch is published, so the jobdb lags slightly
+behind the processing.
 Passing ``--run-from-jobdb`` to ``preprocess_tod``/``multilayer_preprocess_tod``
 resumes a batch run from an existing jobdb's run list instead of rebuilding
 one — useful for continuing a large run that was interrupted (e.g. a Slurm
@@ -174,11 +188,14 @@ and databases.
 
 .. autofunction:: sotodlib.preprocess.preprocess_util.get_preproc_group_out_dict
 
-.. autofunction:: sotodlib.preprocess.preprocess_util.save_group_and_cleanup
+.. autoclass:: sotodlib.preprocess.archive.PreprocessArchive
+   :members:
 
-.. autofunction:: sotodlib.preprocess.preprocess_util.cleanup_obs
+.. autofunction:: sotodlib.preprocess.archive.save_to_archive
 
 .. autofunction:: sotodlib.preprocess.preprocess_util.cleanup_mandb
+
+.. autofunction:: sotodlib.preprocess.preprocess_util.log_preprocess_error
 
 .. autofunction:: sotodlib.preprocess.preprocess_util.get_pcfg_check_aman
 

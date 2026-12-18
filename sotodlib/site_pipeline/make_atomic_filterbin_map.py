@@ -19,6 +19,9 @@ from sotodlib import coords, mapmaking
 from sotodlib.core import Context
 from sotodlib.io import hk_utils
 from sotodlib.preprocess import preprocess_util
+from sotodlib.preprocess.archive import (
+    ArchiveBusyError, DEFAULT_BATCH_SIZE, PreprocessArchive, publish_recovered,
+    save_to_archive)
 from sotodlib.site_pipeline.utils.pipeline import main_launcher
 from sotodlib.utils.procs_pool import get_exec_env
 from so3g.proj import coords as so3g_coords
@@ -394,36 +397,20 @@ def main(
 
     L.info(f'Running {len(obslists_arr)} maps after removing duplicate maps')
 
-    # clean up lingering files from previous incomplete runs
-    for p_config in preprocess_config:
-        fname = p_config['archive']['policy']['filename']
-        os.makedirs(os.path.dirname(fname), exist_ok=True)
-
-    if len(preprocess_config)==1:
-        group_by = np.atleast_1d(preprocess_config[0]['subobs'].get('use', 'detset'))
-
-        policy_dir_init = os.path.join(os.path.dirname(preprocess_config[0]['archive']['policy']['filename']), 'temp')
-        preprocess_util.get_preprocess_db(preprocess_config[0], group_by, L)
-    else:
-        group_by = np.atleast_1d(preprocess_config[0]['subobs'].get('use', 'detset'))
-
-        policy_dir_init = os.path.join(os.path.dirname(preprocess_config[0]['archive']['policy']['filename']), 'temp')
-        preprocess_util.get_preprocess_db(preprocess_config[0], group_by, L)
-
-        policy_dir_proc = os.path.join(os.path.dirname(preprocess_config[1]['archive']['policy']['filename']), 'temp_proc')
-        preprocess_util.get_preprocess_db(preprocess_config[1], group_by, L)
-    for obs in obslists_arr:
-        obs_id = obs[0][0]
-        if len(preprocess_config)==1:
-            preprocess_util.cleanup_obs(obs_id, policy_dir_init, errlog[0], preprocess_config[0], subdir='temp', remove=False)
-        else:
-            preprocess_util.cleanup_obs(obs_id, policy_dir_init, errlog[0], preprocess_config[0], subdir='temp', remove=False)
-            preprocess_util.cleanup_obs(obs_id, policy_dir_proc, errlog[1], preprocess_config[1], subdir='temp_proc', remove=False)
-
-    # remove datasets from final archive file not found in db
-    preprocess_util.cleanup_archive(preprocess_config[0], L)
-    if len(preprocess_config) > 1:
-        preprocess_util.cleanup_archive(preprocess_config[1], L)
+    # Add results left by interrupted runs to the preprocessing archives. If an
+    # archive is busy or read-only, skip this: missing groups are just recomputed.
+    group_by = np.atleast_1d(preprocess_config[0]['subobs'].get('use', 'detset'))
+    temp_subdirs = ['temp', 'temp_proc']
+    for p_config, subdir in zip(preprocess_config, temp_subdirs):
+        try:
+            with PreprocessArchive(p_config, group_by, subdir, L) as archive:
+                for obslist in obslists_arr:
+                    for obs_id, detset, band in (obs[:3] for obs in obslist):
+                        archive.recover(obs_id, [detset, band])
+                publish_recovered(executor, [archive],
+                                  p_config['archive'].get('batch_size', DEFAULT_BATCH_SIZE))
+        except (ArchiveBusyError, PermissionError) as e:
+            L.warning(str(e))
 
     run_list = []
     for oi, ol in enumerate(obslists_arr):
@@ -491,6 +478,9 @@ def main(
             wn_label=args.wn_label,apply_wobble=args.apply_wobble,
             compress=args.compress)
             for r in run_list]
+    # results to add to each preprocessing archive, saved in batches here rather
+    # than by BatchPublisher so that the archive lock is only held while saving
+    unsaved = [[] for _ in preprocess_config]
     for future in as_completed_callable(futures):
         L.info('New future as_completed result')
         try:
@@ -504,13 +494,17 @@ def main(
             future_write_to_log(e, errlog[-1])
             continue
         futures.remove(future)
-        for ii in range(len(errors)):
-            for idx_prepoc in range(len(preprocess_config)):
-                if outputs[ii][idx_prepoc] is not None:
-                    oid = outputs[ii][idx_prepoc]['db_data']['obs:obs_id']
-                    group = [v for k, v in outputs[ii][idx_prepoc]['db_data'].items() if 'dets' in k]
-                    preprocess_util.cleanup_mandb(outputs[ii][idx_prepoc], (oid, group), (errors[ii], None, None),
-                          preprocess_config[idx_prepoc], L)
+        for out_dicts in outputs:
+            for to_save, out_dict in zip(unsaved, out_dicts):
+                if out_dict is not None:
+                    to_save.append(out_dict)
+        for p_config, subdir, to_save in zip(preprocess_config, temp_subdirs, unsaved):
+            if len(to_save) >= p_config['archive'].get('batch_size', DEFAULT_BATCH_SIZE):
+                save_to_archive(p_config, group_by, to_save, subdir, L)
+                to_save.clear()
+    for p_config, subdir, to_save in zip(preprocess_config, temp_subdirs, unsaved):
+        if to_save:
+            save_to_archive(p_config, group_by, to_save, subdir, L)
     L.info("Done")
     return True
 
