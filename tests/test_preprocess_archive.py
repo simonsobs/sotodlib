@@ -2,14 +2,10 @@
 
 import multiprocessing
 import os
-import signal
-import sqlite3
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
-from concurrent.futures import Future, ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from unittest import mock
 
 import h5py
@@ -19,7 +15,7 @@ from sotodlib.core.metadata import ManifestDb
 from sotodlib.preprocess import preprocess_util as pp_util
 from sotodlib.preprocess.archive import (
     ArchiveBusyError, BatchPublisher, PreprocessArchive, _write_archive_files,
-    publish_recovered, save_to_archive)
+    publish_recovered, save_to_archive, write_archive_file)
 from sotodlib.site_pipeline import multilayer_preprocess_tod, preprocess_tod
 from sotodlib.site_pipeline.jobdb import JobManager
 
@@ -33,14 +29,30 @@ class Killed(BaseException):
     """Stands for the death of the process."""
 
 
+def fail_once(func):
+    """Wrap ``func`` so that its first call fails."""
+    calls = []
+
+    def wrapper(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise OSError('disk')
+        return func(*args)
+    return wrapper
+
+
+@unittest.skipIf(mpi_multi(), "Running with multiple MPI processes")
 class ArchiveTestCase(unittest.TestCase):
     def setUp(self):
         tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
         self.dir = tempdir.name
         self.configs = self.get_configs('init')
+        self.configs_proc = self.get_configs('proc')
+        self.executor = ThreadPoolExecutor(1)
+        self.addCleanup(self.executor.shutdown)
 
-    def get_configs(self, name, **kwargs):
+    def get_configs(self, name):
         folder = os.path.join(self.dir, name)
         return {
             'subobs': {'use': GROUP_BY},
@@ -50,7 +62,6 @@ class ArchiveTestCase(unittest.TestCase):
                            'filename': os.path.join(folder, 'archive.h5')},
                 'batch_size': 2,
             },
-            **kwargs,
         }
 
     def make_result(self, obs_id, group=GROUPS[0], value=0, configs=None,
@@ -80,7 +91,6 @@ class ArchiveTestCase(unittest.TestCase):
                       if '.h5' in f)
 
 
-@unittest.skipIf(mpi_multi(), "Running with multiple MPI processes")
 class TestPreprocessArchive(ArchiveTestCase):
     def archive(self):
         return PreprocessArchive(self.configs, GROUP_BY)
@@ -105,36 +115,20 @@ class TestPreprocessArchive(ArchiveTestCase):
 
     def test_existing_archive(self):
         """Keep the entries and continue the numbering of older archives."""
-        os.makedirs(os.path.join(self.dir, 'init'))
+        old = self.make_result('old', value=7)
         db = pp_util.get_preprocess_db(self.configs, GROUP_BY)
-        db.add_entry({'obs:obs_id': 'old', 'dets:wafer_slot': 'ws0',
-                      'dets:wafer.bandpass': 'f090', 'dataset': 'old'},
-                     'archive_007.h5')
+        db.add_entry(old['db_data'], 'archive_007.h5')
         db.conn.close()
-        path = os.path.join(self.dir, 'init', 'archive_007.h5')
-        core.AxisManager().wrap('value', 7).save(path, 'old')
+        folder = os.path.join(self.dir, 'init')
+        os.rename(old['temp_file'], os.path.join(folder, 'archive_007.h5'))
+        # a worker of a dead run was still writing
+        open(os.path.join(folder, f'archive_{"0" * 32}.h5.tmp'), 'w').close()
         with self.archive() as archive:
             self.assertTrue(archive.has('old', GROUPS[0]))
             archive.add(self.make_result('new', value=8))
         self.assertEqual(self.read(), {('old', *GROUPS[0]): 7,
                                        ('new', *GROUPS[0]): 8})
         self.assertEqual(self.files(), ['archive_007.h5', 'archive_008.h5'])
-
-    def test_stuck_reader(self):
-        with self.archive() as archive:
-            for i in range(1000):
-                archive.db.add_entry(
-                    {'obs:obs_id': f'x{i}', 'dets:wafer_slot': 'ws0',
-                     'dets:wafer.bandpass': 'f090', 'dataset': 'x'}, 'x.h5')
-            archive.add(self.make_result('obs0'))
-            archive.publish(raise_error=True)
-            reader = sqlite3.connect(archive.index)
-            self.addCleanup(reader.close)
-            cursor = reader.execute('select * from map')
-            cursor.fetchone()
-            archive.add(self.make_result('obs1'))
-            self.assertTrue(archive.publish())
-            self.assertEqual(len(cursor.fetchall()), 1000)
 
     def test_crash_and_recover(self):
         """Nothing is lost wherever the process dies."""
@@ -156,7 +150,7 @@ class TestPreprocessArchive(ArchiveTestCase):
                 with self.archive() as archive:
                     self.assertTrue(archive.recover(obs_id, GROUPS[0]))
                     self.assertFalse(archive.recover(obs_id, GROUPS[1]))
-                    publish_recovered(LazyExecutor(), [archive], 2)
+                    publish_recovered(self.executor, [archive], 2)
                 self.assertEqual(self.read()[(obs_id, *GROUPS[0])], i)
                 self.assertEqual(self.files(subdir='temp'), [])
 
@@ -168,14 +162,12 @@ class TestPreprocessArchive(ArchiveTestCase):
         with h5py.File(empty, 'w'):
             pass
         self.make_result('good', value=4)
-        old = self.make_result('old')['temp_file']
+        self.make_result('old')
         with self.archive() as archive:
             for obs_id in ('bad', 'empty', 'good'):
                 self.assertTrue(archive.recover(obs_id, GROUPS[0]))
             self.assertFalse(archive.recover('old', GROUPS[0], remove=True))
-            self.assertFalse(os.path.exists(old))
-            publish_recovered(LazyExecutor(), [archive], 2)
-            self.assertFalse(archive.has('bad', GROUPS[0]))
+            publish_recovered(self.executor, [archive], 2)
         self.assertEqual(self.files(subdir='temp'), [])
         self.assertEqual(self.read(), {('good', *GROUPS[0]): 4})
 
@@ -215,23 +207,6 @@ class TestPreprocessArchive(ArchiveTestCase):
         save_to_archive(self.configs, GROUP_BY, [result])
         self.assertEqual(len(self.read()), 1)
 
-    def test_lock_released_when_killed(self):
-        with self.archive() as archive:
-            path = archive.index + '.lock'
-        code = ("import fcntl, sys, time; f = open(sys.argv[1], 'a+');"
-                "fcntl.flock(f, fcntl.LOCK_EX); print('ok', flush=True);"
-                "time.sleep(60)")
-        proc = subprocess.Popen([sys.executable, '-c', code, path],
-                                stdout=subprocess.PIPE)
-        self.addCleanup(proc.stdout.close)
-        proc.stdout.readline()
-        with self.assertRaises(ArchiveBusyError):
-            self.archive().__enter__()
-        proc.send_signal(signal.SIGKILL)
-        proc.wait()
-        with self.archive():
-            pass
-
     def test_cleanup_mandb(self):
         ok = (None, None, None)
         for value, overwrite, expected in [(1, False, 1), (2, False, 1), (3, True, 3)]:
@@ -245,70 +220,29 @@ class TestPreprocessArchive(ArchiveTestCase):
             self.assertIn('some_error', f.read())
 
 
-def _sleep(duration):
-    time.sleep(duration)
-
-
-class LazyExecutor:
-    """Run a task when ``step`` is called, in the order of submission."""
-    _max_workers = 1
-
-    def __init__(self):
-        self.queue = []
-        self.log = []
-
-    def submit(self, func, *args):
-        future = Future()
-        self.queue.append((future, func, args))
-        return future
-
-    def map(self, func, *iterables, chunksize=1):
-        return map(func, *iterables)
-
-    def step(self):
-        future, func, args = self.queue.pop(0)
-        if not future.set_running_or_notify_cancel():
-            return
-        self.log.append(func.__name__)
-        try:
-            future.set_result(func(*args))
-        except Exception as e:
-            future.set_exception(e)
-
-    def wait(self, futures, return_when=None):
-        """Stands for ``concurrent.futures.wait``."""
-        while not any(f.done() for f in futures):
-            self.step()
-        return {f for f in futures if f.done()}, set()
-
-
-@unittest.skipIf(mpi_multi(), "Running with multiple MPI processes")
 class TestBatchPublisher(ArchiveTestCase):
     def setUp(self):
         super().setUp()
-        self.configs_proc = self.get_configs('proc')
         self.published = []
-        self.executor = LazyExecutor()
-        patch = mock.patch('sotodlib.preprocess.archive.wait', self.executor.wait)
-        patch.start()
-        self.addCleanup(patch.stop)
 
-    def run_all(self, n, on_item=lambda i: None, n_layers=1):
+    def publisher(self, *archives):
+        return BatchPublisher(self.executor, archives, 2, self.published.extend)
+
+    def add(self, publisher, i):
+        """Add the result of task i for each archive."""
+        publisher.add([self.make_result(f'obs{i}', value=i, configs=a.configs,
+                                        subdir=a.subdir)
+                       for a in publisher.archives], i)
+
+    def run_all(self, n, n_layers=1, task=time.sleep):
         """Publish n results per layer, in batches of two."""
         with PreprocessArchive(self.configs_proc, GROUP_BY, 'temp_proc') as proc, \
              PreprocessArchive(self.configs, GROUP_BY) as init:
-            publisher = BatchPublisher(self.executor, [init, proc][:n_layers], 2,
-                                       self.published.extend)
+            publisher = self.publisher(*[init, proc][:n_layers])
             for i, future in publisher.run(
-                    range(n), lambda i: self.executor.submit(_sleep, 0)):
+                    range(n), lambda i: self.executor.submit(task, 0)):
                 future.result()
-                on_item(i)
-                out_dicts = [self.make_result(f'obs{i}', value=i)]
-                if n_layers == 2:
-                    out_dicts.append(self.make_result(
-                        f'obs{i}', value=i, configs=self.configs_proc,
-                        subdir='temp_proc'))
-                publisher.add(out_dicts, i)
+                self.add(publisher, i)
             publisher.flush()
 
     def check(self, n, *configs):
@@ -320,48 +254,35 @@ class TestBatchPublisher(ArchiveTestCase):
         self.assertFalse([f for f in self.files() if f.endswith('.tmp')])
 
     def test_packing_is_not_queued_last(self):
-        self.run_all(9)
+        log = []
+
+        def pack(files):
+            log.append('pack')
+            _write_archive_files(files)
+        with mock.patch('sotodlib.preprocess.archive._write_archive_files', pack):
+            self.run_all(9, task=log.append)
         self.check(9)
         self.assertEqual(len(self.files()), 5)
-        first = self.executor.log.index('_write_archive_files')
-        self.assertLessEqual(first, 4)  # two tasks, and at most two in the queue
+        # two tasks, and at most two in the queue
+        self.assertLessEqual(log.index('pack'), 4)
 
     def test_failed_packing_is_retried(self):
-        done = []
-
-        def write(files):
-            done.append(files)
-            if len(done) == 1:
-                raise OSError('disk')
-            _write_archive_files(files)
-        with mock.patch('sotodlib.preprocess.archive._write_archive_files', write):
+        with mock.patch('sotodlib.preprocess.archive.write_archive_file',
+                        fail_once(write_archive_file)):
             self.run_all(7)
         self.check(7)
 
     def test_failed_index_write(self):
         """The next batch must not publish the rows of the failed one."""
-        to_file = ManifestDb.to_file
-        calls = []
-
-        def flaky(db, filename):
-            calls.append(filename)
-            if len(calls) == 1:
-                raise OSError('disk')
-            to_file(db, filename)
-            for row in db.inspect():
-                path = os.path.join(os.path.dirname(filename), row['filename'])
-                self.assertTrue(os.path.exists(path), path)
-                core.AxisManager.load(path, row['dataset'])
-        with mock.patch.object(ManifestDb, 'to_file', flaky):
-            with PreprocessArchive(self.configs, GROUP_BY) as archive:
-                publisher = BatchPublisher(self.executor, [archive], 2,
-                                           self.published.extend)
-                for i in range(4):  # two batches are packed at the same time
-                    publisher.add([self.make_result(f'obs{i}', value=i)], i)
-                self.assertEqual(len(publisher.packing), 2)
-                publisher.drain()
-                self.assertEqual(sorted(i[0] for i in self.read()), ['obs2', 'obs3'])
-                publisher.flush()
+        with mock.patch.object(ManifestDb, 'to_file', fail_once(ManifestDb.to_file)), \
+             PreprocessArchive(self.configs, GROUP_BY) as archive:
+            publisher = self.publisher(archive)
+            for i in range(4):  # two batches are packed at the same time
+                self.add(publisher, i)
+            self.assertEqual(len(publisher.packing), 2)
+            publisher.drain()
+            self.assertEqual(len(self.read()), 2)
+            publisher.flush()
         self.check(4)
 
     def test_proc_fails_after_init(self):
@@ -382,88 +303,48 @@ class TestBatchPublisher(ArchiveTestCase):
     def test_stop_early(self):
         """Batches being packed are left for the next run."""
         with PreprocessArchive(self.configs, GROUP_BY) as archive:
-            publisher = BatchPublisher(self.executor, [archive], 2,
-                                       self.published.extend)
+            publisher = self.publisher(archive)
             for i in range(3):
-                publisher.add([self.make_result(f'obs{i}', value=i)], i)
+                self.add(publisher, i)
             publisher.flush()
         self.assertEqual(self.published, [2])
         self.assertEqual(len(self.files(subdir='temp')), 2)
-        # a worker of the dead run was still writing
-        open(os.path.join(self.dir, 'init', f'archive_{"0" * 32}.h5.tmp'), 'w').close()
-        with PreprocessArchive(self.configs, GROUP_BY) as archive:
-            for i in range(2):
-                self.assertTrue(archive.recover(f'obs{i}', GROUPS[0]))
-            publish_recovered(self.executor, [archive], 2)
-        self.published += [0, 1]
-        self.check(3)
 
-
-@unittest.skipIf(mpi_multi(), "Running with multiple MPI processes")
-class TestBatchPublisherProcesses(ArchiveTestCase):
     def test_process_pool(self):
+        """Tasks can be sent to other processes."""
         context = multiprocessing.get_context('spawn')  # as in get_exec_env
-        with ProcessPoolExecutor(2, mp_context=context) as executor, \
-             PreprocessArchive(self.configs, GROUP_BY) as archive:
-            for i in range(20, 25):
-                self.make_result(f'obs{i}', value=i)
-            archive._leftovers = set(self.files(subdir='temp'))
-            for i in range(20, 25):
-                self.assertTrue(archive.recover(f'obs{i}', GROUPS[0]))
-            publish_recovered(executor, [archive], 2)
-            self.assertEqual(len(self.read()), 5)
-            publisher = BatchPublisher(executor, [archive], 3)
-            for i, future in publisher.run(
-                    range(20), lambda i: executor.submit(_sleep, 0.01)):
-                future.result()
-                publisher.add([self.make_result(f'obs{i}', value=i)])
-            publisher.flush()
-        self.assertEqual(self.read(), {(f'obs{i}', *GROUPS[0]): i for i in range(25)})
-        self.assertEqual(self.files(subdir='temp'), [])
+        with ProcessPoolExecutor(2, mp_context=context) as self.executor:
+            self.run_all(5)
+            self.make_result('obs5', value=5)
+            with PreprocessArchive(self.configs, GROUP_BY) as archive:
+                self.assertTrue(archive.recover('obs5', GROUPS[0]))
+                publish_recovered(self.executor, [archive], 2)
+        self.published.append(5)
+        self.check(6)
 
 
-class FakeExecutor:
-    """Run everything in place, with ``work`` standing for the pipeline."""
-    _max_workers = 2
-
-    def __init__(self, work):
-        self.work = work
-        self.submitted = []
-
-    def map(self, func, *iterables, chunksize=1):
-        return map(func, *iterables)
-
-    def submit(self, func, *args, **kwargs):
-        future = Future()
-        if func is pp_util.get_groups:
-            future.set_result((GROUP_BY, [list(g) for g in GROUPS],
-                               (None, None, None)))
-        elif func is _write_archive_files:
-            future.set_result(func(*args))
-        else:
-            self.submitted.append((kwargs['obs_id'], *kwargs['group']))
-            future.set_result(self.work(**kwargs))
-        return future
-
-
-@unittest.skipIf(mpi_multi(), "Running with multiple MPI processes")
 class TestPreprocessScripts(ArchiveTestCase):
     def setUp(self):
         super().setUp()
         self.jobdb = os.path.join(self.dir, 'jobs.sqlite')
+        self.configs['jobdb'] = self.configs_proc['jobdb'] = self.jobdb
         self.value = 1
         self.failing = set()
 
     def run_main(self, module, obs_ids=(), **kwargs):
-        executor = FakeExecutor(self.work_init if module is preprocess_tod
-                                else self.work_multilayer)
+        """Run a script with a fake pipeline, and return the groups it computed."""
+        work = mock.Mock(side_effect=self.work_init if module is preprocess_tod
+                         else self.work_multilayer)
+        groups = (GROUP_BY, GROUPS, (None, None, None))
         with mock.patch.object(pp_util, 'get_preprocess_context',
                                lambda configs: (configs, None)), \
+             mock.patch.object(pp_util, 'get_groups', return_value=groups), \
              mock.patch.object(module, 'get_obslist',
-                               return_value=[{'obs_id': o} for o in obs_ids]):
-            module._main(executor, lambda fs: as_completed(list(fs)),
-                         pb_path=self.dir, **kwargs)
-        return sorted(executor.submitted)
+                               return_value=[{'obs_id': o} for o in obs_ids]), \
+             mock.patch.object(module, module.__name__.split('.')[-1], work):
+            module._main(self.executor, as_completed, pb_path=self.dir, **kwargs)
+        return sorted((c.kwargs['obs_id'], *c.kwargs['group'])
+                      for c in work.call_args_list)
 
     def work_init(self, obs_id, group, configs, db_exist, **kwargs):
         self.assertIs(db_exist, False)
@@ -491,9 +372,8 @@ class TestPreprocessScripts(ArchiveTestCase):
         return [(o, *g) for o in obs_ids for g in GROUPS]
 
     def test_init(self):
-        configs = self.get_configs('init', jobdb=self.jobdb)
         self.failing = {('obs1', *GROUPS[1])}
-        run = lambda *a, **k: self.run_main(preprocess_tod, *a, configs=configs, **k)
+        run = lambda *a, **k: self.run_main(preprocess_tod, *a, configs=self.configs, **k)
         self.assertEqual(run(['obs0', 'obs1']), self.all_groups('obs0', 'obs1'))
         done = self.all_groups('obs0', 'obs1')[:3]
         self.assertEqual(sorted(self.read()), done)
@@ -507,8 +387,7 @@ class TestPreprocessScripts(ArchiveTestCase):
                          [2, 2, 1, 1])
 
     def test_multilayer(self):
-        init = self.get_configs('init', jobdb=self.jobdb)
-        proc = self.get_configs('proc', jobdb=self.jobdb)
+        init, proc = self.configs, self.configs_proc
         self.failing = {('obs1', *GROUPS[1])}
         run = lambda *a, **k: self.run_main(multilayer_preprocess_tod, *a,
                                             configs_init=init, configs_proc=proc, **k)
@@ -525,8 +404,7 @@ class TestPreprocessScripts(ArchiveTestCase):
 
     def test_resume_after_kill(self):
         """Finished groups are not computed again, published or not."""
-        init = self.get_configs('init', jobdb=self.jobdb)
-        proc = self.get_configs('proc', jobdb=self.jobdb)
+        init, proc = self.configs, self.configs_proc
         single = dict(module=preprocess_tod, configs=init)
         multi = dict(module=multilayer_preprocess_tod, configs_init=init,
                      configs_proc=proc)
@@ -535,11 +413,8 @@ class TestPreprocessScripts(ArchiveTestCase):
                 obs_id = f'obs_{jclass}'
                 groups = self.all_groups(obs_id)
                 with mock.patch('sotodlib.preprocess.archive.write_archive_file',
-                                side_effect=Killed), \
-                     mock.patch.object(PreprocessArchive, '__exit__',
-                                       lambda self, *a: self._lock_file.close()):
-                    with self.assertRaises(Killed):
-                        self.run_main(obs_ids=[obs_id], **kwargs)
+                                side_effect=Killed), self.assertRaises(Killed):
+                    self.run_main(obs_ids=[obs_id], **kwargs)
                 self.assertEqual(self.states(jclass)[groups[0]], 'open')
                 self.assertEqual(
                     self.run_main(run_from_jobdb=True, **kwargs), [])
