@@ -85,18 +85,18 @@ fields (e.g. detset, or ``["wafer_slot", "wafer.bandpass"]``), and
   is skipped and only ``process()`` re-runs on top of the already-computed
   products -- e.g. reapplying a filter fit on real data to a signal-only sim
   without redoing the fit.
-
 - **Batches**: results are published every ``archive.batch_size`` groups (default
-  50). Each batch is written to a new file, ``<filename>_<number>.h5``, and the
-  index is then replaced in one step, so both can be read during a run. A larger
-  batch size gives fewer files, but results take longer to appear. The files are
-  written by the workers, between two groups; only the main process updates the index.
+  50). Each batch is written to a new numbered file, e.g. ``preprocess_archive_000.h5``,
+  and the index is then replaced in one step, so both can be read during a run.
+  A larger batch size gives fewer files, but results take longer to appear.
+  ``multilayer_preprocess_tod`` uses the value from the proc config for both layers.
 - **Interrupted runs**: finished groups that were not published yet are kept in
   ``temp`` (or ``temp_proc``) next to the archive, and added by the next run that
-  includes them.
-- **One writer**: only one job can write to an archive at a time. A second one stops
-  with ``ArchiveBusyError``. The lock, ``<index>.lock``, is released when the job
-  ends, even if it is killed; the file itself stays and is harmless.
+  includes them, or deleted if it uses ``--overwrite``.
+- **One writer**: only one job can write to an archive at a time. A second
+  preprocessing job stops with ``ArchiveBusyError``, while a mapmaker continues and
+  leaves its results in ``temp`` (or ``temp_proc``) for a later run. The
+  ``<index>.lock`` file stays after the job ends and is harmless.
 
 Preprocessing job tracking (``jobdb``)
 ::::::::::::::::::::::::::::::::::::::
@@ -104,6 +104,8 @@ Preprocessing job tracking (``jobdb``)
 Preprocessing configs can optionally include a top-level ``jobdb`` key giving
 the path to a SQLite database that tracks the state (``open``/``done``/
 ``failed``) of each preprocessing job (an obs_id + group combination).
+A job is marked ``done`` once its batch is published, so the jobdb lags slightly
+behind the processing.
 Passing ``--run-from-jobdb`` to ``preprocess_tod``/``multilayer_preprocess_tod``
 resumes a batch run from an existing jobdb's run list instead of rebuilding
 one — useful for continuing a large run that was interrupted (e.g. a Slurm
