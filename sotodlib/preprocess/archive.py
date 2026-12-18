@@ -390,6 +390,10 @@ def publish_recovered(executor, archives, batch_size):
     """
     for archive in archives:
         recovered, archive.recovered = archive.recovered, {}
+        if not recovered:
+            continue
+        archive.logger.info(
+            f"Checking and packing {len(recovered)} results left in '{archive.subdir}' by an interrupted run")
         datasets = [o['db_data']['dataset'] for o in recovered.values()]
         errors = executor.map(_check_temp_file, recovered, datasets, chunksize=20)
         with BatchPublisher(executor, [archive], batch_size) as publisher:
