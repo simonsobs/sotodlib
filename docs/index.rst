@@ -15,7 +15,7 @@ Welcome to SOTODLib's documentation!
    axisman.rst
    flagman.rst
    context.rst
-   g3tsmurf.rst
+   l2_archive.rst
    data_packaging.rst
    hwp.rst
    hkdb.rst

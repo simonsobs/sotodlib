@@ -1,4 +1,4 @@
-""" This module includes all the database definitions used with G3tSmurf, broken out 
+""" This module includes all the database definitions used with L2Archive, broken out 
 here to reduce the overall number of lines in each module. 
 """
 from enum import Enum
@@ -82,8 +82,8 @@ class SupRsyncType(Enum):
 
 class Finalize(Base):
     """Table for tracking what the finalization times for different agents were
-    at the last g3tsmurf update. Will have a special row for the archive update
-    time that will have the name G3tSMURF.
+    at the last L2Archive update. Will have a special row for the archive update
+    time that will have the name L2Archive.
 
     Attributes
     -----------
@@ -99,7 +99,7 @@ class Finalize(Base):
     time = db.Column(db.Float)
 
 
-class Observations(Base):
+class L2Observations(Base):
     """Times of continuous detector readout. This table is named obs and serves
     as the ObsDb table when loading via Context. This table is meant to by built
     off of Level 2 data, before the data from different stream_id/smurf slots have
@@ -194,7 +194,7 @@ class Observations(Base):
 
 
 class Tags(Base):
-    """Tags used to mark Observations.
+    """Tags used to mark L2Observations.
 
     To have these automatically added, use
     sodetlib.smurf_funct.smurf_ops.stream_g3_on( S, tag= 'tag1,tag2')
@@ -270,7 +270,7 @@ class Files(Base):
     ## this is a string for compatibility with sotodlib, not because it makes
     ## sense here
     obs_id = db.Column(db.String, db.ForeignKey("obs.obs_id"))
-    observation = relationship("Observations", back_populates="files")
+    observation = relationship("L2Observations", back_populates="files")
 
     stream_id = db.Column(db.String)
     timing = db.Column(db.Boolean)
@@ -388,7 +388,7 @@ class TuneSets(Base):
     tunes = relationship("Tunes", back_populates="tuneset")
     ## many to many
     observations = relationship(
-        "Observations", secondary=association_table_obs, back_populates="tunesets"
+        "L2Observations", secondary=association_table_obs, back_populates="tunesets"
     )
 
     ## many to many

@@ -6,7 +6,7 @@ import os
 import datetime
 
 from sotodlib.io.imprinter import *
-from sotodlib.io.g3tsmurf_db import Files
+from sotodlib.io.l2_archive_db import Files
 
 from ._helpers import mpi_multi
 
@@ -19,17 +19,17 @@ if mpi_multi():
 @pytest.fixture(scope="session", autouse=True)
 def imprinter():
     with tempfile.NamedTemporaryFile(mode='w') as f:
-        g3tsmurf_file = tempfile.NamedTemporaryFile(mode='w', delete=False)
-        g3tsmurf_config = {
+        l2_archive_file = tempfile.NamedTemporaryFile(mode='w', delete=False)
+        l2_archive_config = {
             "data_prefix": "/data",
-            "db_path": "test_g3tsmurf.db"
+            "db_path": "test_l2_archive.db"
         }
-        yaml.dump(g3tsmurf_config, g3tsmurf_file)
-        g3tsmurf_file.close()
+        yaml.dump(l2_archive_config, l2_archive_file)
+        l2_archive_file.close()
         
         im_config = {
             'db_path': '_pytest_imprinter.db',
-            'g3tsmurf': g3tsmurf_file.name,
+            'l2_archive': l2_archive_file.name,
             'output_root': 'test_output',
             'tel_tubes': {
                 'lat': {
@@ -48,8 +48,8 @@ def delete_imprinter_db(imprinter):
     yield
     if os.path.exists(imprinter.db_path):
         os.remove(imprinter.db_path)
-    if os.path.exists('test_g3tsmurf.db'):
-        os.remove('test_g3tsmurf.db')
+    if os.path.exists('test_l2_archive.db'):
+        os.remove('test_l2_archive.db')
 
 @pytest.fixture
 def obsset():
@@ -63,11 +63,11 @@ def obsset():
     file.stop = dt_t1
     file.n_channels = 10
     
-    obs1 = create_autospec(spec=G3tObservations, instance=True)
+    obs1 = create_autospec(spec=L2Observations, instance=True)
     obs1.obs_id = f"oper_slot1_{t0}" 
     obs1.files = [file] * 2
     obs1.timing = True
-    obs2 = create_autospec(spec=G3tObservations, instance=True)
+    obs2 = create_autospec(spec=L2Observations, instance=True)
     obs2.obs_id = f"oper_slot2_{t0}"
     obs2.files = [file] * 2
     obs2.timing = True
