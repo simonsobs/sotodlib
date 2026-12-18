@@ -108,8 +108,8 @@ def preprocessing(
     aman.stm_cal.wrap(
         "sampling_rate", 1 / np.median(np.diff(aman.timestamps)), overwrite=True
     )
-    get_chopping_status(aman, **chopping_kws)
-    get_timing_cut(aman, **window_kws)
+    get_chopping_status(aman, **(chopping_kws or {}))
+    get_timing_cut(aman, **(window_kws or {}))
     get_chopping_freqs(aman)
     get_signal_temp(aman, hkdata)
 
@@ -142,7 +142,7 @@ def preprocessing(
         else:
             filter_freq = CHOPPING_FREQS[freq_key]
 
-        filtering(aman, freq_key, filter_freq, delete_tod=delete_tod, **filter_kws)
+        filtering(aman, freq_key, filter_freq, delete_tod=delete_tod, **(filter_kws or {}))
         get_coadd_data(aman, freq_key, n_bins, det_mask)
         if delete_tod:
             aman.move(f"signal_lpf_{freq_key}", None)
