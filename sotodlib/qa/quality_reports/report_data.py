@@ -43,7 +43,8 @@ class ReportDataConfig:
         cal_targets: Optional[List[str]] = None,
         show_hk_pb: bool = False,
         noise_scale_factor: float = 1,
-        logger: Optional[logging.Logger] = None
+        logger: Optional[logging.Logger] = None,
+        apex_data_success: Optional[bool] = None,
     ) -> None:
         self.ctx_path: str = ctx_path
         self.platform: Literal["satp1", "satp2", "satp3", "lat"] = platform
@@ -57,6 +58,7 @@ class ReportDataConfig:
         self.make_cov_map = make_cov_map
         self.noise_scale_factor = noise_scale_factor
         self.logger = logger if logger is not None else logging.getLogger(__name__)
+        self.apex_data_success = apex_data_success
 
         if cal_targets is None:
             self.cal_targets = ["jupiter", "saturn", "tau_A", "tauA", "cenA", "mars"]
@@ -255,8 +257,11 @@ def get_and_merge_apex_pwv(cfg: ReportDataConfig, toco_pwv=None):
     tuple[np.ndarray, np.ndarray] or None
         (timestamps, pwv) sorted by timestamp.
     """
+    cfg.apex_data_success = False
+
     try:
         apex = get_apex_data(cfg)
+        cfg.apex_data_success = apex is not None
     except Exception as e:
         errmsg = f"{type(e)}: {e}"
         tb = "".join(traceback.format_tb(e.__traceback__))

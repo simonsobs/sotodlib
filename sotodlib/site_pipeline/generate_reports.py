@@ -2,6 +2,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import traceback
 from importlib import reload
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
@@ -85,6 +86,48 @@ def _average_duration_hours(obs_list) -> float:
 
 def _safe_percent(value: float, total: float) -> float:
     return np.round(100 * value / total, 2) if total > 0 else np.nan
+
+
+def _has_finite_data(value) -> bool:
+    arr = np.asarray(value)
+    if arr.size == 0:
+        return False
+    if arr.dtype.names is not None:
+        return any(_has_finite_data(arr[name]) for name in arr.dtype.names)
+    try:
+        return bool(np.any(np.isfinite(arr.astype(float))))
+    except (TypeError, ValueError):
+        return False
+
+
+def _apex_status_msg(status: Optional[bool]) -> str:
+    if status is True:
+        text = "APEX PWV data: successfully read"
+        background = "#e8f5e9"
+        border = "#2e7d32"
+        color = "#1b5e20"
+    elif status is False:
+        text = "APEX PWV data: not loaded"
+        background = "#ffebee"
+        border = "#c62828"
+        color = "#b71c1c"
+    else:
+        text = "APEX PWV data: status unavailable"
+        background = "#fff8e1"
+        border = "#f9a825"
+        color = "#795548"
+
+    return (
+        f'<div style="margin:12px 20px; padding:10px 14px; border-left:5px solid {border}; '
+        f'background:{background}; color:{color}; font-weight:600; border-radius:4px;">{text}</div>'
+    )
+
+
+def _inject_html_msg(html: str, msg: str) -> str:
+    match = re.search(r"<body\b[^>]*>", html, flags=re.IGNORECASE)
+    if match is None:
+        return msg + html
+    return html[:match.end()] + msg + html[match.end():]
 
 
 def _obs_dates(obs_list) -> set:
@@ -456,6 +499,7 @@ def _main(
             else:
                 data = ReportData.load(data_file)
                 data.pwv = _load_current_pwv(data_cfg)
+                data.cfg.apex_data_success = data_cfg.apex_data_success
 
             if data_cfg.make_cov_map:
                 if not os.path.exists(map_fits_file) or cfg.overwrite_cov_map:
@@ -564,6 +608,16 @@ def render_report(
     cmb_obs = [o for o in unique_obs if o.obs_subtype == "cmb"]
     cal_obs = [o for o in unique_obs if o.obs_subtype == "cal"]
 
+    cmb_obs_ids = {o.obs_id: o for o in data.obs_list if o.obs_type == "obs" and o.obs_subtype == "cmb"}
+    yield_obs_ids = {obs_id for obs_id, o in cmb_obs_ids.items() if _has_finite_data(o.num_valid_dets)}
+    noise_obs_ids = {
+        obs_id
+        for obs_id, o in cmb_obs_ids.items()
+        if _has_finite_data(o.array_nep) or _has_finite_data(o.det_nep)
+    }
+    yield_noise_obs_ids = yield_obs_ids & noise_obs_ids
+    n_cmb_obs_ids = len(cmb_obs_ids)
+
     pwv_stats = _pwv_time_stats(data.pwv, start, stop, cfg.good_pwv_lim)
     total_time_hrs = pwv_stats["total_time_hrs"]
     good_pwv_time_hrs = pwv_stats["good_time_hrs"]
@@ -597,6 +651,13 @@ def render_report(
         "Number of Observations": len(unique_obs),
         "Number of CMB Observations": len(cmb_obs),
         "Number of Cal Observations": len(cal_obs),
+        "Number of CMB obs_ids": n_cmb_obs_ids,
+        "Number of CMB obs_ids with Yield Data": len(yield_obs_ids),
+        "Percentage of CMB obs_ids with Yield Data [%]": _safe_percent(len(yield_obs_ids), n_cmb_obs_ids),
+        "Number of CMB obs_ids with Noise Data": len(noise_obs_ids),
+        "Percentage of CMB obs_ids with Noise Data [%]": _safe_percent(len(noise_obs_ids), n_cmb_obs_ids),
+        "Number of CMB obs_ids with Yield and Noise Data": len(yield_noise_obs_ids),
+        "Percentage of CMB obs_ids with Yield and Noise Data [%]": _safe_percent(len(yield_noise_obs_ids), n_cmb_obs_ids),
         "Number of > 20 min Gaps Between Obs": len(gaps),
         "Longest Gap Between Obs (hrs)": np.round(longest_gap / SECONDS_PER_HOUR, 2),
         "Time Spent on CMB Observations (hrs)": np.round(cmb_time_hrs, 1),
@@ -653,10 +714,14 @@ def render_report(
         "cmb_plot_views": plots.get_cmb_plot_views(data),
         "plots": plot_html,
         "general_stats": general_stats,
+        "apex_data_success": data.cfg.apex_data_success,
     }
 
+    html = template.render(jinja_data)
+    html = _inject_html_msg(html, _apex_status_msg(data.cfg.apex_data_success))
+
     with open(output_path, "w", encoding="utf-8") as output_file:
-        output_file.write(template.render(jinja_data))
+        output_file.write(html)
 
 
 def get_parser(parser: Optional[argparse.ArgumentParser] = None) -> argparse.ArgumentParser:
