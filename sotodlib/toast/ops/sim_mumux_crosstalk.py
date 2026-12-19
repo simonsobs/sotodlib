@@ -412,7 +412,7 @@ class SimMuMUXCrosstalk(Operator):
             pwv = obs.telescope.site.weather.pwv.to_value(u.um) if self.atmosphere_simulated else 1000
 
             # Add an offset to the TODs if sky signal is not loaded
-            sky_offset = 10 / det_scale  # K
+            sky_offset = 10 if not self.atmosphere_simulated else 0  # K
 
             Phi0 = self._draw_Phi0(temp_obs, focalplane, good_dets)
             dPhi0dT = self._evaluate_dPhi0dT(
@@ -484,7 +484,7 @@ class SimMuMUXCrosstalk(Operator):
                 # Translate crosstalk into temperature units and scale to
                 # match input data
                 det_data[det_target] += (
-                    (self._squid_phase_to_temperature(crosstalk, dPhi0dT[det_target]) - sky_offset)
+                    self._squid_phase_to_temperature(crosstalk, dPhi0dT[det_target])
                     / det_scale
                 )
 
