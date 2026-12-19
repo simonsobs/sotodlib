@@ -651,78 +651,6 @@ See Part 1 for description
    :module: sotodlib.site_pipeline.get_brightsrc_pointing_step2
    :func: get_parser
 
-
-make_read_det_match
--------------------
-This script generates the readout ID to detector ID mapping required to
-translate between the detector hardware information (ex: pixel position) and the
-readout IDs of the resonators used to index the SMuRF data. The script uses the 
-G3tSmurf database to generate a list of TuneSets (tune files) for a set of
-arrays / stream ids and runs the DetMap mapping software to generate a mapping
-between detectors and resonators. The saved metadata is formatted so with the
-correctly formatted Context file the detector ids can be automatically loaded in
-the ``det_info`` AxisManager.
-
-Config file format
-``````````````````
-Here's an example configuration file. Many of these values depend on hardware
-setup and readout software setup. Making the detector ID info only requires a
-subset of these parameters but the processes are linked so it is probably worth
-always having the same configuration file. Tested mapping strategies include
-``assignment`` and ``map_by_freq``.
-
-.. code-block:: yaml
-
-    data_prefix : "/path/to/level2/data/"
-    g3tsmurf_db: "/path/to/g3tsmurf.db"
-    read_db: "/path/to/readout_2_detector_manifest.db"
-    read_info: "/path/to/readout_2_detector_hdf5.h5"
-    det_db : "/path/to/det_info/wafer/det_info_manifest.db"
-    det_info : "/path/to/det_info/wafer/det_info_hdf5.h5"
-
-    arrays:
-      # name must match DetMap array names
-      - name: "Cv4"
-        stream_id: "ufm_cv4"
-        # Based on hardware config
-        north_is_highband: False
-        dark_bias_lines: []
-        # how we want to call DetMap
-        mapping :
-          version : 0
-          strategy: "assignment"
-          # parameters for mapping strategy
-          params: {
-            "output_parent_dir":"/writable/path/",
-            "do_csv_output": False,
-            "verbose": False,
-            "save_layout_plot": False,
-            "show_layout_plot": False,
-            }
-
-Context file format
-```````````````````
-To load these metadata with context, these entries must be part of the context
-file. Since the detector hardware information loads off of the ``det_id`` field,
-which is loaded from the readout to detector mapping, the order of the metadata 
-entries mater.
-
-.. code-block:: yaml
-    
-    imports:
-      - sotodlib.io.load_smurf
-      - sotodlib.io.metadata
-
-    obs_loader_type: 'g3tsmurf'
-
-    metadata:
-        - db: "/path/to/readout_2_detector_manifest.db"
-          det_info: true
-        - db: "/path/to/det_info/wafer/det_info_manifest.db"
-          det_info: true
-          multi: true
-
-
 update_det_match
 ------------------
 
@@ -1508,6 +1436,42 @@ Command line arguments
    :module: sotodlib.site_pipeline.update_mapviewer_dbs
    :func: get_parser
    :prog: update-mapviewer-dbs
+
+planet-map-quality-check
+------------------------
+
+This module runs pre-specified quality check on the observations automatically. 
+Right now, designed to run for the MF SATs, with per-band parameters set. 
+
+Command line arguments
+``````````````````````
+
+.. argparse::
+   :module: sotodlib.site_pipeline.planet_map_quality_check
+   :func: get_parser
+   :prog: planet-map-quality-check
+
+The parameters and the paths for the metadata are given in the corresponding config file:
+
+.. code-block:: yaml
+
+      output_map_path: '/so/site-pipeline/satp1/maps/satp1_planet_261124m/'
+
+      save_dir: '/so/metadata/satp1/manifests/obs_quality_check/satp1_obs_quality_check_261124m' # path to save the output h5 file and sqlite index file 
+      
+      h5_path: '{save_dir}/quality_check_261124.h5'
+      index_path: '{save_dir}/quality_check_261124.sqlite'
+      failed_cache: '{save_dir}/failed_obsids_261124.yaml'
+
+      query:
+          tags: ['jupiter', 'taua'] # tags for observations you want to pick up
+          all_wafers: True # whether to include all wafers in obs or only the ones with tags. If True, it will include all wafers in obs regardless of tags. If False, it will only include wafers with tags.
+          bands: ['f090', 'f150']
+          fwhm_max: {'f090':31, 'f150':22}
+          fwhm_min: {'f090':20, 'f150':15}
+          mask_rad: {'f090':29, 'f150':20}
+          threshold: 0.05
+          init_gauss_params: [0,0,0.003,0.003,0.0,0] # X0 center, Y0 center, variance in X, variance in Y, rotation parameter, offset
 
 QDS Monitor
 ===========

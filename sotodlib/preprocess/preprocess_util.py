@@ -10,6 +10,7 @@ import traceback
 import inspect
 from pathlib import Path
 import re
+from collections.abc import Mapping
 from tqdm import tqdm
 from sotodlib.hwp import hwp_angle_model
 from sotodlib.coords import pointing_model
@@ -17,7 +18,7 @@ from sotodlib.coords.helpers import get_deflected_sightline
 from sotodlib.coords import demod as demod_mm
 from sotodlib.tod_ops import t2pleakage
 from sotodlib.core.flagman import has_any_cuts
-from sotodlib.site_pipeline.jobdb import JState
+from sotodlib.site_pipeline.jobdb import JState, JobLockedError
 from sotodlib.core.util import H5ContextManager
 
 from .. import core
@@ -50,6 +51,102 @@ class PreprocessErrors:
         tb = ''.join(traceback.format_tb(e.__traceback__))
 
         return errmsg, tb
+
+
+def get_jobdb_config(configs):
+    """Return the JobDB path and update batch size from a preproc config.
+
+    ``jobdb`` may use the historical string form or the mapping form that
+    supplies ``path`` and an optional ``batch_size``.
+    """
+    config = configs.get("jobdb")
+    if config is None:
+        return None, 1
+    if isinstance(config, (str, os.PathLike)):
+        return os.fspath(config), 1
+    if not isinstance(config, Mapping):
+        raise TypeError("jobdb must be a path, a mapping, or null.")
+
+    path = config.get("path")
+    batch_size = config.get("batch_size", 1)
+    if path is not None and not isinstance(path, (str, os.PathLike)):
+        raise TypeError("jobdb.path must be a filesystem path or null.")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) \
+            or batch_size < 1:
+        raise ValueError("jobdb.batch_size must be a positive integer.")
+    return (None if path is None else os.fspath(path)), batch_size
+
+
+def clear_stale_jobdb_locks(jdb, logger):
+    """Clear JobDB locks left behind by an interrupted run.
+
+    Assumes a single pipeline run per JobDB: any lock present at startup
+    belongs to a run that was killed between locking and unlocking.
+    """
+    stale = jdb.get_jobs(locked=True)
+    if stale:
+        logger.warning(f"Clearing {len(stale)} stale JobDB locks from an "
+                       "interrupted run.")
+        jdb.clear_locks(stale)
+
+
+def update_jobdb(jdb, updates):
+    """Apply a batch of preprocessing state updates to JobDB.
+
+    Each update is a mapping containing ``job``, ``jstate`` and ``error``.
+    Updates are matched by job ID so database query ordering cannot associate
+    a result with the wrong observation.
+    """
+    if not updates:
+        return
+
+    updates_by_id = {update["job"].id: update for update in updates}
+    if len(updates_by_id) != len(updates):
+        raise ValueError("A JobDB update batch contains duplicate job IDs.")
+
+    requested = [update["job"] for update in updates]
+    with jdb.locked(requested, count=len(requested)) as locked_jobs:
+        locked_by_id = {job.id: job for job in locked_jobs}
+        missing = [job.id for job in requested if job.id not in locked_by_id]
+        if missing:
+            raise JobLockedError(
+                f"Could not lock all jobs in preprocessing batch; missing {missing}."
+            )
+
+        for job_id, job in locked_by_id.items():
+            update = updates_by_id[job_id]
+            job.mark_visited()
+            job.jstate = update["jstate"]
+            for tag in job._tags:
+                if tag.key == "error":
+                    tag.value = update["error"]
+
+
+def summarize_preprocess_errors(obs_errors, run_list, raise_error=False):
+    """Count up number of failed preprocess groups and obs_ids."""
+    n_obs_fail = 0
+    n_groups_fail = 0
+
+    for out_meta in obs_errors.values():
+        n_failed = sum(
+            entry["error"] not in (None, PreprocessErrors.LoadSuccess)
+            for entry in out_meta
+        )
+
+        n_groups_fail += n_failed
+        if out_meta and n_failed == len(out_meta):
+            n_obs_fail += 1
+
+    msg = (
+        f"preprocessing is done with "
+        f"{n_obs_fail}/{len(obs_errors)} failed obsids "
+        f"and {n_groups_fail}/{len(run_list)} failed groups"
+    )
+
+    if raise_error and n_groups_fail > 0:
+        raise RuntimeError(msg)
+
+    return msg
 
 
 def _get_aman_encodings(encodings, field):
@@ -1375,7 +1472,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             os.path.exists(configs_init['archive']['index'])
             and not db_init_exist
         ):
-            logger.warn(f"{obs_id}: {group} not found in init db and skip missing={skip_missing}")
+            logger.warning(f"{obs_id}: {group} not found in init db and skip missing={skip_missing}")
             return None, None, None, (PreprocessErrors.SkipMissingError, None, None)
         # proc db exists but entry not in proc db
         if (
@@ -1383,7 +1480,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             and os.path.exists(configs_proc['archive']['index'])
             and not db_proc_exist
         ):
-            logger.warn(f"{obs_id}: {group} not found in proc db and skip missing={skip_missing}")
+            logger.warning(f"{obs_id}: {group} not found in proc db and skip missing={skip_missing}")
             return None, None, None, (PreprocessErrors.SkipMissingError, None, None)
 
     # Cannot run if proc db exists but init db does not
@@ -1635,9 +1732,6 @@ def cleanup_mandb(out_dict, out_meta, errors, configs, logger=None, overwrite=Fa
                     if overwrite and dts in f_dest:
                         del f_dest[dts]
                     f_src.copy(f_src[f'{dts}'], f_dest, f'{dts}')
-                    for member in f_src[dts]:
-                        if isinstance(f_src[f'{dts}/{member}'], h5py.Dataset):
-                            f_src.copy(f_src[f'{dts}/{member}'], f_dest[f'{dts}'], f'{dts}/{member}')
 
         if db_manager is not None:
             # Use the batch manager
