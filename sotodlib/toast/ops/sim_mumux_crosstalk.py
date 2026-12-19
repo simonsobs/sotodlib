@@ -135,6 +135,16 @@ class SimMuMUXCrosstalk(Operator):
         help="Draw new phase offsets for every observation and realization",
     )
 
+    atmosphere_simulated = Bool(
+        True,
+        help="Whether atmosphere is simulated in the TODs",
+    )
+
+    flag_only = Bool(
+        False,
+        help="Only flag collided resonators, do not apply crosstalk",
+    )
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
@@ -161,7 +171,7 @@ class SimMuMUXCrosstalk(Operator):
                 counter1 = obs.session.uid
                 counter2 = self.realization
             else:
-                counter1, counter2 = 0, 0
+                counter1, counter2 = self.realization, self.realization
             key1 = focalplane[det]["uid"]
             key2 = 234561
 
@@ -314,6 +324,18 @@ class SimMuMUXCrosstalk(Operator):
                 "Cannot calculate detector parameters -- no JBolo models available"
             )
 
+        # Check whether atmosphere is simulated in the TODs
+        if self.atmosphere_simulated:
+            log.info_rank(
+                "Assuming atmosphere is present and using PWV-dependent JBolo parameters",
+                comm=data.comm.comm_world,
+            )
+        else:
+            log.info_rank(
+                "Assuming atmosphere is not present and fixing JBolo parameters",
+                comm=data.comm.comm_world,
+            )
+
         for obs in data.obs:
             # Get the original number of process rows in the observation.  We
             # use this when redistributing back to the original distribution.
@@ -386,8 +408,11 @@ class SimMuMUXCrosstalk(Operator):
             ).apply(temp_data)
             input_data = temp_obs.detdata[self._temp_detdata_name]
 
-            # Get observation parameters for dPhi0dT calculation
-            pwv = obs.telescope.site.weather.pwv.to_value(u.um)
+            # Get observation parameters for dPhi0dT calculation, defaulting to 1 mm PWV
+            pwv = obs.telescope.site.weather.pwv.to_value(u.um) if self.atmosphere_simulated else 1000
+
+            # Add an offset to the TODs if sky signal is not loaded
+            sky_offset = 10 if not self.atmosphere_simulated else 0  # K
 
             Phi0 = self._draw_Phi0(temp_obs, focalplane, good_dets)
             dPhi0dT = self._evaluate_dPhi0dT(
@@ -403,7 +428,7 @@ class SimMuMUXCrosstalk(Operator):
                     continue
                 crosstalk = np.zeros_like(input_data[det_target])
                 target_squid_phase = self._temperature_to_squid_phase(
-                    input_data[det_target],
+                    input_data[det_target] + sky_offset,
                     Phi0[det_target],
                     dPhi0dT[det_target],
                 )
@@ -422,20 +447,20 @@ class SimMuMUXCrosstalk(Operator):
                         # No contribution from this source detector
                         continue
                     source_squid_phase = self._temperature_to_squid_phase(
-                        input_data[det_source],
+                        input_data[det_source] + sky_offset,
                         Phi0[det_source],
                         dPhi0dT[det_source],
                     )
 
                     # Add crosstalk if not collided resonator
-                    if not np.isnan(chi):
+                    if not np.isnan(chi) and not self.flag_only:
                         crosstalk += chi * np.sin(
                             source_squid_phase - target_squid_phase
                         )
                         det_msg += f"\n  {det_source} (phi0={Phi0[det_source]:0.2e}, "
                         det_msg += f"dphi0dT={dPhi0dT[det_source]:0.2e}) "
                         det_msg += f"chi = {chi:0.2e}"
-                    else:
+                    elif np.isnan(chi):
                         # If collided, flag both detectors
                         msg = f"{obs.name}: collision, cutting {det_target} "
                         msg += f"and {det_source}"
@@ -452,6 +477,8 @@ class SimMuMUXCrosstalk(Operator):
                         temp_obs.detdata[self.det_flags][det_source] |= (
                             self.det_flag_mask
                         )
+                    else:
+                        continue
                 log.debug(det_msg)
 
                 # Translate crosstalk into temperature units and scale to
