@@ -1,4 +1,3 @@
-from collections import OrderedDict
 import glob
 import os
 import pickle
@@ -6,19 +5,19 @@ import random
 import re
 import subprocess
 import sys
+from collections import OrderedDict
 from time import time
 
 import healpy as hp
 import matplotlib.pyplot as plt
-from matplotlib.cbook import flatten
 import numpy as np
-from scipy.optimize import leastsq
 import scipy.signal
-
-import toast
+from matplotlib.cbook import flatten
+from scipy.optimize import leastsq
 from toast.pixels_io_healpix import read_healpix
 from toast.scripts import toast_healpix_coadd
 
+import toast
 
 # Map ordering:
 # - maps in MapCache are kept in NESTED ordering for efficient co-add

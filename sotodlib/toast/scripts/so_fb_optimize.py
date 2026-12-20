@@ -23,8 +23,8 @@ from time import time
 import healpy as hp
 import matplotlib.pyplot as plt
 import numpy as np
+import yaml
 from matplotlib.cbook import flatten
-from ruamel.yaml import YAML
 from toast.mpi import MPI
 from toast.pixels_io_healpix import read_healpix
 from toast.traits import string_to_trait, trait_to_string
@@ -37,33 +37,35 @@ from .so_fb_optimize_mapcache import MapCache
 
 
 def load_first_guess(comm, outdir, input_map, mode):
+    log = toast.utils.Logger.get()
     first_guess = None
-    all_paths = None
+    all_paths_dict = None
 
     if comm is None or comm.rank == 0:
         fname = f"{outdir}/optimized_step0000.pck"
         if os.path.isfile(fname):
-            print(f"Loading first guess from {fname}")
+            log.info(f"Loading first guess from {fname}")
             with open(fname, "rb") as f:
                 first_guess = pickle.load(f)
             try:
-                all_paths = first_guess.all_paths
+                all_paths_dict = first_guess.all_paths
             except:
                 # Old style pickle file
-                first_guess, all_paths = first_guess
+                first_guess, all_paths_dict = first_guess
     if comm is not None:
-        all_paths = comm.bcast(all_paths)
-        if all_paths is not None:
-            # Successful load. Broadcast the first_guess 
+        all_paths_dict = comm.bcast(all_paths_dict)
+        if all_paths_dict is not None:
+            # Successful load. Broadcast the first_guess
             first_guess = comm.bcast(first_guess)
 
-    return first_guess, all_paths
+    return first_guess, all_paths_dict
 
 
-def save_first_guess(comm, outdir, first_guess, all_paths):
+def save_first_guess(comm, outdir, first_guess, all_paths_dict):
+    log = toast.utils.Logger.get()
     if comm is None or comm.rank == 0:
         fname = f"{outdir}/optimized_step0000.pck"
-        print(f"Saving first guess to {fname}")
+        log.info(f"Saving first guess to {fname}")
         with open(fname, "wb") as f:
             pickle.dump(first_guess, f)
 
@@ -73,10 +75,11 @@ def list_paths(comm, indir, map_pattern, filter_prefix="HIERARCH FILTER"):
     # The key is the map name
     # This function opens the header of the file matching map_pattern to see
     # what parameters are in the folder, assuming they start with filter_prefix in there
+    log = toast.utils.Logger.get()
     nobs = 0
     nmaps = 0
     all_obs = []
-    all_paths_dict = dict()
+    all_paths_dict = {}
 
     """ Let's assume the directory structure is like this:
     top directory/however many layers of filtering choices/obs_id-wafer/maps
@@ -95,18 +98,15 @@ def list_paths(comm, indir, map_pattern, filter_prefix="HIERARCH FILTER"):
                     }
                     # I'm not super convinced by my choice of the map path as key
                     all_paths_dict[map_path] = {
-                        "obs_id-wafer": oid,
-                        "filter_choices": filter_dict,
+                        "oid": oid,
+                        "filter_dict": filter_dict,
                     }
                     nmaps += 1
                     if oid not in all_obs:
                         all_obs.append(oid)
                         nobs += 1
 
-        print(
-            f"Found a total of {nmaps} configs for {nobs} wafer observations ",
-            flush=True,
-        )
+        log.info_rank(f"Found a total of {nmaps} configs for {nobs} wafer observations")
 
     if comm is not None:
         all_paths_dict = comm.bcast(all_paths_dict)
@@ -115,6 +115,41 @@ def list_paths(comm, indir, map_pattern, filter_prefix="HIERARCH FILTER"):
     return all_paths_dict, all_obs
 
 
+def downselect_filter_configs(all_paths_dict, selection_rules, comm=None):
+    """ 
+    Drop wafer-obs maps whose filter choices conflict with selection_rules.
+
+    Arguments:
+    all_path_dict: a dictionary with the filters for the map at the location
+        indicated by the key
+    selection_rules: a dictionary with the filters for which we only wish to
+        optimize over specific values. Filter names are keys and values are 
+        strings or lists of strings.
+    """
+    log = toast.utils.Logger.get()
+    matched_keys = {option: False for option in selection_rules}
+    kept_paths_dict = {}
+    for map_path, config_props in all_paths_dict.items():
+        config_choices = config_props["filter_dict"]
+        config_matches = True
+        for option, requested_value in selection_rules.items():
+            if option not in config_choices:
+                continue
+            matched_keys[option] = True
+            if isinstance(requested_value, list):
+                selected = config_choices[option] in requested_value
+            else:
+                selected = config_choices[option] == requested_value
+            if not selected:
+                config_matches = False
+                break
+        if config_matches:
+            kept_paths_dict[map_path] = config_props
+    for option, matched in matched_keys.items():
+        if not matched:
+            log.warning_rank(f"Filter option {option} matches no config", comm=comm)
+    log.info_rank(f"After downselect {len(kept_paths_dict)} configs left", comm=comm) 
+    return kept_paths_dict
 
 
 def main(opts=None, comm=None):
@@ -136,6 +171,13 @@ def main(opts=None, comm=None):
         default=False,
         action="store_true",
         help="Hybridize better candidates by combining best steps",
+    )
+
+    parser.add_argument(
+        "--dry", 
+        default=False,
+        action="store_true",
+        help="only do the search for files"
     )
 
     parser.add_argument(
@@ -163,8 +205,8 @@ def main(opts=None, comm=None):
     )
 
     parser.add_argument(
-        "--incov_pattern",
-        default="filtered_incov",
+        "--invcov_pattern",
+        default="filtered_invcov",
         help="how the inverse covariance files end, minus extension",
     )
 
@@ -237,6 +279,13 @@ def main(opts=None, comm=None):
         help="Regex to match against the filter configuration string",
     )
 
+    parser.add_argument(
+        "--selection_rules",
+        required=False,
+        default=None,
+        help="YAML file of option values that configs must match to be included",
+    )
+
     args = parser.parse_args(args=opts)
 
     fname_input = args.fname_input.format(band=args.band)
@@ -274,13 +323,11 @@ def main(opts=None, comm=None):
         theory = comm.bcast(theory)
 
 
-    if rank == 0:
-        print(f"Running Optimize with {ntask} NPI tasks")
+    log.info_rank(f"Running Optimize with {ntask} NPI tasks", comm=comm)
     prefix = f"{rank:04} : "
 
     mem = memreport(msg="(whole node)", comm=comm, silent=True)
-    if rank == 0:
-        print(f"Start of the workflow:  {mem}")
+    log.info_rank(f"Start of the workflow:  {mem}", comm=comm)
 
     # (
     #     indir,
@@ -303,7 +350,7 @@ def main(opts=None, comm=None):
     mapcache = MapCache(comm=comm, prefix=prefix, cachedir=f"{args.cachedir}/{args.band}")
     input_map = read_healpix(fname_input, [0, 1, 2], nest=False)
 
-    first, all_paths = load_first_guess(comm, args.outdir, input_map, args.mode)
+    first, all_paths_dict = load_first_guess(comm, args.outdir, input_map, args.mode)
 
     # Temporary fix for old, saved guesses
     if first is not None and not hasattr(first, "band"):
@@ -316,9 +363,39 @@ def main(opts=None, comm=None):
         first.wbin = args.wbin
         first.score_function = args.score_function
     # Temporary fix ends
-
-    if all_paths is None:
-        all_paths, all_obs = list_paths(comm, args.indir, args.map_pattern)
+    t0 = time()
+    if all_paths_dict is None:
+        all_paths_dict, all_obs = list_paths(comm, args.indir, args.map_pattern)
+        log.info_rank(f"Took {time()-t0:.2f}s")
+        t0 = time()
+    if args.selection_rules is not None:
+        # Ditch configs that do not match the requested filter choices
+        if not os.path.isfile(args.selection_rules):
+            msg = f"Filter file not found: {args.selection_rules}"
+            log.error_rank(msg, comm=comm)
+            raise RuntimeError(msg)
+        with open(args.selection_rules, "r") as f:
+            selection_rules = yaml.safe_load(f)
+        if selection_rules is None:
+            selection_rules = {}
+        nconfigs_before = len(all_paths_dict)
+        all_paths_dict = downselect_filter_configs(
+            all_paths_dict, selection_rules, comm=comm
+        )
+        nconfigs_kept = len(all_paths_dict)
+        if nconfigs_kept < nconfigs_before:
+            log.info_rank(
+                f"Filtered out {nconfigs_before - nconfigs_kept} of "
+                f"{nconfigs_before} configs",
+                comm=comm,
+            )
+            if all_obs is not None:
+                all_obs = []
+                for config_props in all_paths_dict.values():
+                    if config_props["oid"] not in all_obs:
+                        all_obs.append(config_props["oid"])
+        else:
+            log.info_rank(f"Kept all {nconfigs_before} configs", comm=comm)
 
     mapcache.load()
     if not mapcache.loaded:
@@ -326,41 +403,47 @@ def main(opts=None, comm=None):
             # Check that all listed maps exist
             missing_dirs = ""
             missing_files = ""
-            for path, values in all_paths.items():
-                """
-                [OPTIONS FILTER HERE]
-                """
-                folder = "".join(path.split("/")[:-1])
+            for map_path in all_paths_dict:
+                folder = "/".join(map_path.split("/")[:-1])
                 if not os.path.isdir(folder):
-                    missing_dirs += f"{path}\n"
+                    missing_dirs += f"{map_path}\n"
                 if not os.path.isdir(folder.replace(args.indir, args.indir_tf)):
                     missing_dirs += f"{folder.replace(args.indir, args.indir_tf)}\n"
-                for fname in (path, 
-                              path.replace(args.map_pattern, args.incov_pattern), 
-                              path.replace(args.indir, args.indir_tf),
-                              path.replace(args.indir, args.indir_tf).replace(args.map_pattern, args.incov_pattern)):
-                    
+                for fname in (map_path,
+                              map_path.replace(args.map_pattern, args.invcov_pattern),
+                              map_path.replace(args.indir, args.indir_tf),
+                              map_path.replace(args.indir, args.indir_tf).replace(args.map_pattern, args.invcov_pattern)):
+
                     if not os.path.isfile(fname):
                         missing_files += f"{fname}\n"
 
             if len(missing_dirs) != 0:
                 msg = f"ERROR: following folders are not available on disk:\n{missing_dirs}"
+                log.error(msg)
                 raise RuntimeError(msg)
             if len(missing_files) != 0:
                 msg = f"ERROR: following files could not be found on disk:\n{missing_files}"
+                log.error(msg)
                 raise RuntimeError(msg)
         if comm is not None:
             comm.Barrier()
-        mapcache.load_maps(list(all_paths.keys()))
+        mapcache.load_maps(list(all_paths_dict.keys()))
         mapcache.save()
     if comm is not None:
         comm.Barrier()
     cache = mapcache.to_dict()
+    if args.selection_rules is not None:
+        # A cache loaded from disk may contain ditched configs
+        cache = {
+            map_path: cache_entry
+            for map_path, cache_entry in cache.items()
+            if map_path in all_paths_dict
+        }
 
     mem = memreport(msg="(whole node)", comm=comm, silent=True)
-    if rank == 0:
-        print(f"After loading map cache:  {mem}")
-    return
+    log.info_rank(f"After loading map cache:  {mem}", comm=comm)
+    if args.dry:
+        return
     if first is None:
         first = generate_first_guess(
             comm,
@@ -372,14 +455,14 @@ def main(opts=None, comm=None):
             args.indir_tf,
             args.band,
             cache,
-            all_paths,
+            all_paths_dict,
             input_map,
             args.mode,
             args.wbin,
             args.score_function,
             args.nflip,
         )
-        save_first_guess(comm, args.outdir, first, all_paths)
+        save_first_guess(comm, args.outdir, first, all_paths_dict)
 
     first.prefix = prefix
     first.outdir = args.outdir
@@ -389,7 +472,7 @@ def main(opts=None, comm=None):
         nobs_task = int(nobs / ntask)
         if nobs_task * ntask < nobs:
             nobs_task += 1
-        print(
+        log.info(
             f"There are {nobs} wafer observations, {ntask} tasks and {nobs/ntask} "
             f"observations per task."
         )
@@ -397,14 +480,13 @@ def main(opts=None, comm=None):
         if ntask_use * nobs_task < nobs:
             ntask_use += 1
         ntask_idle = ntask - ntask_use
-        print(f"There will be {ntask_idle} tasks with no observations.")
+        log.info(f"There will be {ntask_idle} tasks with no observations.")
 
     current = first
     fitness = [current.fitness()]
 
     mem = memreport(msg="(whole node)", comm=comm, silent=True)
-    if rank == 0:
-        print(f"Before iterations:  {mem}")
+    log.info_rank(f"Before iterations:  {mem}", comm=comm)
 
     for step in range(1, args.nstep + 1):
         # for step in range(700, nstep + 1):
@@ -416,7 +498,7 @@ def main(opts=None, comm=None):
             first,
             step,
             cache,
-            all_paths,
+            all_paths_dict,
             input_map,
             args.sampling_mode,
             args.band,  # temporary
@@ -426,11 +508,11 @@ def main(opts=None, comm=None):
         )
         if next_ is None or next_.name == current.name:
             if args.sampling_mode == "step":
-                if comm is None or comm.rank == 0:
-                    print(
-                        f"Failed to improve fitness with steps, switching to "
-                        f"full optimization"
-                    )
+                log.info_rank(
+                    f"Failed to improve fitness with steps, switching to "
+                    f"full optimization",
+                    comm=comm,
+                )
                 args.sampling_mode = "full"
                 next_ = current
             else:

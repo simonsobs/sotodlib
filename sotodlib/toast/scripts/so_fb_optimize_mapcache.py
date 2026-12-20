@@ -7,6 +7,9 @@ import numpy as np
 from mpi4py import MPI
 from pshmem import MPIShared
 from toast.pixels_io_healpix import read_healpix
+from toast.utils import Logger
+
+log = Logger.get()
 
 
 class MapCache:
@@ -48,7 +51,7 @@ class MapCache:
             # Load
             t1 = time()
             m = read_healpix(fname, None, nest=True, dtype=self.dtype, verbose=False)
-            print(self.prefix + f"Loaded {fname} in {time()-t1:.3f}s")
+            log.info(f"{self.prefix}Loaded {fname} in {time()-t1:.3f}s")
             m = np.atleast_2d(m)
             if npix is None:
                 npix = m[0].size
@@ -96,8 +99,8 @@ class MapCache:
         if self.comm is not None:
             self.comm.Barrier()
             if self.comm.rank == 0:
-                print(
-                    self.prefix + f"{nfile} maps loaded in {time() - t1:.1f}s. "
+                log.info(
+                    f"{self.prefix}{nfile} maps loaded in {time() - t1:.1f}s. "
                     f"Gathering loaded maps to the root process"
                 )
             t2 = time()
@@ -148,7 +151,7 @@ class MapCache:
             mask_offset_list = self.comm.gather(my_mask_offsets)
             self.comm.Barrier()
             if self.comm.rank == 0:
-                print(self.prefix + f"Gathered maps in {time() - t2:.1f}s.")
+                log.info(f"{self.prefix}Gathered maps in {time() - t2:.1f}s.")
         else:
             map_cache = my_map_cache
             mask_cache = my_mask_cache
@@ -204,37 +207,43 @@ class MapCache:
         if self.shared:
             if self.rank == 0:
                 gb = map_cache_size * 4 / 2**30
-                print(self.prefix + f"Allocating {gb:.3f}GB to hold maps")
+                log.info(f"{self.prefix}Allocating {gb:.3f}GB to hold maps")
             self.map_cache = MPIShared((map_cache_size,), self.dtype, self.comm)
             if self.rank == 0:
                 gb = self.map_cache.data.nbytes / 2**30
-                print(self.prefix + f"Allocated {gb:.3f}GB to hold maps")
+                log.info(f"{self.prefix}Allocated {gb:.3f}GB to hold maps")
             self.map_cache.set(my_map_cache, fromrank=0)
         else:
             if self.rank == 0:
                 gb = map_cache_size * 4 / 2**30 * self.ntask
-                print(self.prefix + f"Allocating {gb:.3f}GB to hold maps")
-            self.map_cache = self.comm.bcast(my_map_cache)
+                log.info(f"{self.prefix}Allocating {gb:.3f}GB to hold maps")
+            if self.comm is None:
+                self.map_cache = my_map_cache
+            else:
+                self.map_cache = self.comm.bcast(my_map_cache)
         del my_map_cache
 
         if self.shared:
             if self.rank == 0:
                 gb = mask_cache_size * 8 / 2**30
-                print(self.prefix + f"Allocating {gb:.3f}GB to hold indices")
+                log.info(f"{self.prefix}Allocating {gb:.3f}GB to hold indices")
             self.mask_cache = MPIShared((mask_cache_size,), np.int64, self.comm)
             if self.rank == 0:
                 gb = self.mask_cache.data.nbytes / 2**30
-                print(self.prefix + f"Allocated {gb:.3f}GB to hold indices")
+                log.info(f"{self.prefix}Allocated {gb:.3f}GB to hold indices")
             self.mask_cache.set(my_mask_cache, fromrank=0)
         else:
             if self.rank == 0:
                 gb = mask_cache_size * 8 / 2**30 * self.ntask
-                print(self.prefix + f"Allocating {gb:.3f}GB to hold indices")
-            self.mask_cache = self.comm.bcast(my_mask_cache)
+                log.info(f"{self.prefix}Allocating {gb:.3f}GB to hold indices")
+            if self.comm is None:
+                self.mask_cache = my_mask_cache
+            else:
+                self.mask_cache = self.comm.bcast(my_mask_cache)
         del my_mask_cache
 
         if self.rank == 0:
-            print(self.prefix + f"Loaded and cached all maps in {time() - t1:.1f}s")
+            log.info(f"{self.prefix}Loaded and cached all maps in {time() - t1:.1f}s")
 
         self.loaded = True
 
@@ -249,7 +258,7 @@ class MapCache:
             good = self.mask_cache[mask_ind]
             ngood = good.size
             if ngood == 0:
-                print(self.prefix + f"WARNING: {fname} is empty")
+                log.warning(f"{self.prefix}{fname} is empty")
                 cache[fname] = (m, good, self.npix)
             else:
                 cache[fname] = (m.reshape(-1, ngood, copy=False), good, self.npix)
@@ -261,7 +270,7 @@ class MapCache:
             # Do not save
             return
 
-        if self.comm.rank == 0:
+        if self.rank == 0:
             os.makedirs(self.cachedir, exist_ok=True)
 
             fname_meta = os.path.join(self.cachedir, "meta.pck")
@@ -270,25 +279,25 @@ class MapCache:
             fname_map_offsets = os.path.join(self.cachedir, "map_offsets.pck")
             fname_mask_offsets = os.path.join(self.cachedir, "mask_offsets.pck")
             
-            print(f"Writing {fname_meta}")
+            log.info(f"Writing {fname_meta}")
             with open(fname_meta, "wb") as f:
                 pickle.dump([self.npix, self.dtype], f)
 
-            print(f"Writing {fname_map}")
+            log.info(f"Writing {fname_map}")
             np.save(fname_map, self.map_cache)
 
-            print(f"Writing {fname_map_offsets}")
+            log.info(f"Writing {fname_map_offsets}")
             with open(fname_map_offsets, "wb") as f:
                 pickle.dump(self.map_offsets, f)
 
-            print(f"Writing {fname_mask}")
+            log.info(f"Writing {fname_mask}")
             np.save(fname_mask, self.mask_cache)
 
-            print(f"Writing {fname_mask_offsets}")
+            log.info(f"Writing {fname_mask_offsets}")
             with open(fname_mask_offsets, "wb") as f:
                 pickle.dump(self.mask_offsets, f)
 
-            print(self.prefix + f"Saved cache in {time() - t1:.1f}s")
+            log.info(f"{self.prefix}Saved cache in {time() - t1:.1f}s")
 
         return
 
@@ -298,7 +307,7 @@ class MapCache:
             # Do not save
             return
 
-        if self.comm.rank == 0:
+        if self.rank == 0:
             fname_meta = os.path.join(self.cachedir, "meta.pck")
             fname_map = os.path.join(self.cachedir, "map_cache.npy")
             fname_mask = os.path.join(self.cachedir, "mask_cache.npy")
@@ -313,12 +322,12 @@ class MapCache:
                     fname_mask_offsets,
             ]:
                 if not os.path.isfile(fname):
-                    print(f"File not found: {fname}")
+                    log.debug(f"File not found: {fname}")
                     not_found = True
             if not_found:
-                print(f"No cached maps in {self.cachedir}")
+                log.info(f"No cached maps in {self.cachedir}")
             else:
-                print(f"Loading cached maps from {self.cachedir}")
+                log.info(f"Loading cached maps from {self.cachedir}")
                 with open(fname_meta, "rb") as f:
                     npix, dtype = pickle.load(f)
                 map_cache = np.load(fname_map)
@@ -340,16 +349,23 @@ class MapCache:
             mask_cache = None
             mask_offsets = None
 
-        not_found = self.comm.bcast(not_found)
+        if self.comm is not None:
+            not_found = self.comm.bcast(not_found)
         if not_found:
             return
 
-        self.npix = self.comm.bcast(npix)
-        self.dtype = self.comm.bcast(dtype)
-        map_cache_size = self.comm.bcast(map_cache_size)
-        mask_cache_size = self.comm.bcast(mask_cache_size)
-        self.map_offsets = self.comm.bcast(map_offsets)
-        self.mask_offsets = self.comm.bcast(mask_offsets)
+        if self.comm is None:
+            self.npix = npix
+            self.dtype = dtype
+            self.map_offsets = map_offsets
+            self.mask_offsets = mask_offsets
+        else:
+            self.npix = self.comm.bcast(npix)
+            self.dtype = self.comm.bcast(dtype)
+            map_cache_size = self.comm.bcast(map_cache_size)
+            mask_cache_size = self.comm.bcast(mask_cache_size)
+            self.map_offsets = self.comm.bcast(map_offsets)
+            self.mask_offsets = self.comm.bcast(mask_offsets)
         self.fnames = sorted(list(self.map_offsets.keys()))
 
         # Allocate shared memory
@@ -360,9 +376,9 @@ class MapCache:
 
             if self.rank == 0:
                 gb = self.map_cache.data.nbytes / 2**30
-                print(self.prefix + f"Allocated {gb:.3f}GB to hold maps")
+                log.info(f"{self.prefix}Allocated {gb:.3f}GB to hold maps")
                 gb = self.mask_cache.data.nbytes / 2**30
-                print(self.prefix + f"Allocated {gb:.3f}GB to hold indices")
+                log.info(f"{self.prefix}Allocated {gb:.3f}GB to hold indices")
 
             # Populate the memory from rank 0
 
@@ -371,15 +387,21 @@ class MapCache:
         else:
             if self.rank == 0:
                 gb = map_cache_size * 4 / 2**30 * self.ntask
-                print(self.prefix + f"Allocating {gb:.3f}GB to hold maps")
-            self.map_cache = self.comm.bcast(map_cache)
+                log.info(f"{self.prefix}Allocating {gb:.3f}GB to hold maps")
+            if self.comm is None:
+                self.map_cache = map_cache
+            else:
+                self.map_cache = self.comm.bcast(map_cache)
             if self.rank == 0:
                 gb = mask_cache_size * 8 / 2**30 * self.ntask
-                print(self.prefix + f"Allocating {gb:.3f}GB to hold indices")
-            self.mask_cache = self.comm.bcast(mask_cache)
+                log.info(f"{self.prefix}Allocating {gb:.3f}GB to hold indices")
+            if self.comm is None:
+                self.mask_cache = mask_cache
+            else:
+                self.mask_cache = self.comm.bcast(mask_cache)
 
         if self.rank == 0:
-            print(self.prefix + f"Loaded cache in {time() - t1:.1f}s")
+            log.info(f"{self.prefix}Loaded cache in {time() - t1:.1f}s")
 
         self.loaded = True
 
