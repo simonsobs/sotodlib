@@ -1,5 +1,5 @@
 """
-Plan Books: read the level 2 G3tSmurf database and register the Books that
+Plan Books: read the L2Archive (level 2) database and register the Books that
 should be made from it in the Imprinter ("book") database. This script writes
 no data; it only decides which level 2 observations belong together and
 records the resulting Books with status UNBOUND, ready for ``make_book``.
@@ -15,13 +15,13 @@ Three registration passes run per invocation:
 2. ``hk`` Books, one per timecode directory under ``<data_prefix>/hk``,
    excluding the most recent (still growing) one.
 3. ``smurf`` and ``stray`` Books, one per timecode, driven by the suprsync
-   TimeCodes rows in G3tSmurf. ``smurf`` Books need all metadata transfers
+   TimeCodes rows in L2Archive. ``smurf`` Books need all metadata transfers
    complete; ``stray`` Books additionally need all file transfers complete and
    every obs/oper Book in the timecode successfully bound.
 
 Nothing is ever planned past the finalization time (see
-``G3tSmurf.get_final_time``), so ``update_g3thk_database`` and
-``update_g3tsmurf_db`` must both have run recently. If the databases are stale
+``L2Archive.get_final_time``), so ``update_g3thk_database`` and
+``update_l2_archive`` must both have run recently. If the databases are stale
 by more than ``--delay_warning`` hours the script warns; past
 ``--delay_error`` hours it raises, rather than plan Books over data that may
 still be in transit.
@@ -74,7 +74,7 @@ def main(
     delay_error: float = 6,
     ):
     """
-    Update the book plan database with new data from the g3tsmurf database.
+    Update the book plan database with new data from the L2Archive database.
 
     Parameters
     ----------
@@ -90,10 +90,10 @@ def main(
     force_single_stream : bool, optional
         If True, tream multi-wafer data as if it were single wafer data, by default False
     update_delay : float, optional
-        The range of time to search through g3tsmurf db for new data in units of
+        The range of time to search through the L2Archive db for new data in units of
         days, by default 1
     update_delay_timecodes : float, optional
-        The range of time to search through g3tsmurf db for new data in units of
+        The range of time to search through the L2Archive db for new data in units of
         days for timecode books, by default 7
     min_ctime_timecodes : Optional[float], optional
         The minimum ctime to include in the book plan for timecode (hk, smurf, stray) books, by default None
@@ -105,13 +105,13 @@ def main(
         if True, will send monitor information to influx, set to false by
         default so we can use identical config files for development
     delay_warning: float, optional
-        if max_ctime - SMURF.final time > delay_warning: print warning about stale 
+        if max_ctime - l2_archive.final time > delay_warning: print warning about stale 
         databases. Additionally, for any incomplete observations (obs), if max_ctime - 
         obs.timestamp > delay_warning: look to see if a new stream has been started for 
         obs.stream_id and force completion of the earlier obs.
         delay_warning is specified in hours.
     delay_error: float, optional
-        if max_ctime - SMURF.final time > delay_error: raise an error about stale 
+        if max_ctime - l2_archive.final time > delay_error: raise an error about stale 
         databases. Additionally, for any incomplete observations (obs), if max_ctime - 
         obs.timestamp > delay_error: raise error about incomplete obseravtions.
         delay_error is specified in hours.
@@ -137,7 +137,7 @@ def main(
 
     # obs and oper books
     logger.info("Registering obs/oper Books")
-    _, update_errors = imprinter.update_bookdb_from_g3tsmurf(
+    _, update_errors = imprinter.update_bookdb_from_l2(
         min_ctime=min_ctime, max_ctime=max_ctime,
         ignore_singles=False,
         stream_ids=stream_ids,
@@ -267,7 +267,7 @@ def get_parser(parser=None):
     if parser is None:
         parser = argparse.ArgumentParser(
             description="Register the Books that should be made from the "
-            "level 2 G3tSmurf database into the imprinter database. Writes no "
+            "L2Archive (level 2) database into the imprinter database. Writes no "
             "data; run make_book afterwards to bind the registered Books."
         )
     parser.add_argument('--config', type=str,

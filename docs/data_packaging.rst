@@ -38,7 +38,7 @@ survived the earlier ones.
     <data_prefix>/hk/<tc>/       ---->  G3tHk (hk db)        <---- update_g3thk_database
       *.g3 from OCS aggregator
 
-    <data_prefix>/smurf/<tc>/    ---->  G3tSmurf (lvl2 db)   <---- update_g3tsmurf_db
+    <data_prefix>/smurf/<tc>/    ---->  L2Archive (lvl2 db)  <---- update_l2_archive
     <data_prefix>/timestreams/          files, observations,
       *.g3 from SMuRF                   timecodes, finalization
 
@@ -68,9 +68,9 @@ The scripts, in the order they must run:
    * - :ref:`update_g3thk_database <dpkg-update-g3thk-database>`
      - ~hourly
      - Index new housekeeping ``.g3`` files into the G3tHk database.
-   * - :ref:`update_g3tsmurf_db <dpkg-update-g3tsmurf-db>`
+   * - :ref:`update_l2_archive <dpkg-update-l2-archive>`
      - ~hourly, after the HK indexer
-     - Index new SMuRF files, observations and timecodes into G3tSmurf, and
+     - Index new SMuRF files, observations and timecodes into L2Archive, and
        advance the data-transfer finalization time.
    * - :ref:`update_book_plan <dpkg-update-book-plan>`
      - ~hourly, after the SMuRF indexer
@@ -268,10 +268,10 @@ The single most important safety mechanism in the pipeline is the
 Level 2 data has arrived on the DAQ node and been indexed.  Books are never
 planned past it.
 
-It is computed by :meth:`sotodlib.io.load_smurf.G3tSmurf.get_final_time` as
+It is computed by :meth:`sotodlib.io.load_smurf.L2Archive.get_final_time` as
 the minimum over:
 
-* ``G3tSmurf.last_update`` — how far ``update_g3tsmurf_db`` has indexed;
+* ``L2Archive.last_update`` — how far ``update_l2_archive`` has indexed;
 * the ``finalized_until`` HK field published by each relevant
   ``smurf-suprsync`` and ``timestream-suprsync`` agent, i.e. how much data
   each SMuRF server has successfully transferred;
@@ -282,11 +282,11 @@ out which servers were actually in control of which ``stream_id`` over the
 window, so that a server that was switched off does not hold back the
 finalization time for wafers it was not driving.
 
-This is why ``update_g3thk_database`` must run before ``update_g3tsmurf_db``,
+This is why ``update_g3thk_database`` must run before ``update_l2_archive``,
 and both must run before ``update_book_plan``: the transfer status is itself
 housekeeping data.
 
-Related timecode bookkeeping lives in the G3tSmurf ``TimeCodes`` table, which
+Related timecode bookkeeping lives in the L2Archive ``TimeCodes`` table, which
 records a row when a suprsync agent finishes transferring a timecode's
 ``FILES`` or ``META``.  ``smurf`` Books are registered once all ``META``
 entries exist; ``stray`` Books once all ``FILES`` entries exist *and* every
@@ -300,14 +300,14 @@ Four independent stores are involved.  All of them are SQLite by default and
 all of them are indexes over data that lives on a filesystem — none of them
 hold bulk data.
 
-G3tSmurf
+L2Archive
     Index of Level 2 SMuRF data: files, frames, observations, tunes, channel
     assignments, timecodes and finalization state.  Written by
-    ``update_g3tsmurf_db``.  See :doc:`g3tsmurf`.
+    ``update_l2_archive``.  See :doc:`l2_archive`.
 
 G3tHk
     Index of Level 2 housekeeping files, the agents in them and their fields.
-    Written by ``update_g3thk_database``.  G3tSmurf reads it to compute the
+    Written by ``update_g3thk_database``.  L2Archive reads it to compute the
     finalization time.  (This is distinct from :mod:`sotodlib.io.hkdb`, which
     indexes *Level 3* housekeeping for analysis — see :doc:`hkdb`.)
 
@@ -324,12 +324,12 @@ Librarian
     :meth:`~sotodlib.io.imprinter.Imprinter.upload_book_to_librarian` and
     :meth:`~sotodlib.io.imprinter.Imprinter.check_book_in_librarian`.
 
-There is exactly one Imprinter instance and one G3tSmurf instance per DAQ
+There is exactly one Imprinter instance and one L2Archive instance per DAQ
 node, in one-to-one correspondence.  A housekeeping-only node — a site-wide HK
 aggregator, say — is the exception: it sets ``build_det: False`` and its
-G3tSmurf config file defines only ``data_prefix`` and ``g3thk_db``, so it has
-a G3tHk database, no G3tSmurf database, and no reason to run
-``update_g3tsmurf_db``.
+L2Archive config file defines only ``data_prefix`` and ``g3thk_db``, so it has
+a G3tHk database, no L2Archive database, and no reason to run
+``update_l2_archive``.
 
 
 .. _dpkg-configuration:
@@ -352,14 +352,14 @@ changing.
 
     # $DATAPKG_ENV
     lvl2_data:  /path/to/level2        # {lvl2_data}/<platform>/{hk,smurf,timestreams}
-    lvl2_smurf: /path/to/databases     # g3tsmurf.db and imprinter.db
+    lvl2_db:    /path/to/databases     # l2_archive.db and imprinter.db
     lvl2_hkdb:  /path/to/databases     # g3hk.db
     configs:    /path/to/site-pipeline-configs
     staged:     /path/to/staging       # output_root for bound Books
 
 A config file then refers to those tags::
 
-    g3tsmurf_db: "{lvl2_smurf}/satp1/g3tsmurf.db"
+    l2_archive_db: "{lvl2_db}/satp1/l2_archive.db"
 
 The tag names are arbitrary — the ones above are the names the SO configs
 happen to use.  Any tag a config uses simply has to be defined in the
@@ -377,17 +377,17 @@ One tag is special: ``DATAPKG_ENV`` must define ``configs`` for
 path as ``<configs>/<platform>/imprinter.yaml``.  This is why every platform's
 config directory has to use exactly that filename.
 
-G3tSmurf configuration
-----------------------
+L2Archive configuration
+-----------------------
 
-Shared by ``update_g3tsmurf_db``, ``update_g3thk_database`` and (indirectly,
-via the ``g3tsmurf`` key of the Imprinter config) everything else:
+Shared by ``update_l2_archive``, ``update_g3thk_database`` and (indirectly,
+via the ``l2_archive`` key of the Imprinter config) everything else:
 
 .. code-block:: yaml
 
-    data_prefix: "{lvl2_data}/<platform>"     # contains hk/, smurf/, timestreams/
-    g3tsmurf_db: "{lvl2_smurf}/<platform>/g3tsmurf.db"
-    g3thk_db:    "{lvl2_hkdb}/<platform>/g3hk.db"
+    data_prefix:   "{lvl2_data}/<platform>"     # contains hk/, smurf/, timestreams/
+    l2_archive_db: "{lvl2_db}/<platform>/l2_archive.db"
+    g3thk_db:      "{lvl2_hkdb}/<platform>/g3hk.db"
 
     finalization:
       servers:
@@ -411,9 +411,9 @@ Imprinter configuration
 
 .. code-block:: yaml
 
-    db_path: "{lvl2_smurf}/<platform>/imprinter.db"   # the book database
+    db_path: "{lvl2_db}/<platform>/imprinter.db"      # the book database
     daq_node: satp1                          # names hk/smurf/stray books & dirs
-    g3tsmurf: "{configs}/<platform>/g3tsmurf_config.yaml"
+    l2_archive: "{configs}/<platform>/l2_archive_config.yaml"
     output_root: "{staged}"                  # where bound books are written
     librarian_conn: <connection name>        # key in the hera_librarian client settings
     build_hk: True                           # register/bind hk books?
@@ -551,7 +551,7 @@ Constraints on the Prefect schedules
 However the cron schedules are set, they have to respect the dependencies
 described in the :ref:`overview <data-packaging>`:
 
-* ``update_g3thk_database`` before ``update_g3tsmurf_db`` before
+* ``update_g3thk_database`` before ``update_l2_archive`` before
   ``update_book_plan``, since the finalization time is computed from
   housekeeping data.
 * ``update_delay`` (and ``update_delay_timecodes``) should comfortably exceed
@@ -579,28 +579,28 @@ By default the script picks up where it left off, starting 10 seconds before
 the last file already in the database.  ``--from-scratch`` (or an empty
 database) restarts from ctime ``1.6e9``, which takes a while.
 
-This must run *before* ``update_g3tsmurf_db``, because the suprsync
-``finalized_until`` fields it indexes are what set the G3tSmurf finalization
+This must run *before* ``update_l2_archive``, because the suprsync
+``finalized_until`` fields it indexes are what set the L2Archive finalization
 time.
 
-It reads the same G3tSmurf config file as ``update_g3tsmurf_db``, of which
+It reads the same L2Archive config file as ``update_l2_archive``, of which
 only the ``data_prefix`` and ``g3thk_db`` keys are used, and its Prefect
 deployment normally fires a little ahead of that one.
 
 .. code-block:: bash
 
     python -m sotodlib.site_pipeline.update_g3thk_database \
-        /path/to/g3tsmurf_config.yaml
+        /path/to/l2_archive_config.yaml
 
 .. argparse::
     :module: sotodlib.site_pipeline.update_g3thk_database
     :func: get_parser
     :prog: update_g3thk_database
 
-.. _dpkg-update-g3tsmurf-db:
+.. _dpkg-update-l2-archive:
 
-update_g3tsmurf_db
-------------------
+update_l2_archive
+-----------------
 
 Indexes Level 2 SMuRF data and advances the finalization time.  In order, it:
 
@@ -637,29 +637,29 @@ This is the one data-packaging element registered with the
 
 .. code-block:: bash
 
-    so-site-pipeline update-g3tsmurf-db /path/to/g3tsmurf_config.yaml
+    so-site-pipeline update-l2-archive /path/to/l2_archive_config.yaml
 
 The user running it needs read, write and execute permission on the database
 file.
 
 .. argparse::
-    :module: sotodlib.site_pipeline.update_g3tsmurf_db
+    :module: sotodlib.site_pipeline.update_l2_archive
     :func: get_parser
-    :prog: update-g3tsmurf-db
+    :prog: update-l2-archive
 
 .. _dpkg-update-book-plan:
 
 update_book_plan
 ----------------
 
-Reads the G3tSmurf database and decides which Level 2 observations belong
+Reads the L2Archive database and decides which Level 2 observations belong
 together in which Book, then registers those Books as ``UNBOUND``.  It writes
 no data.
 
 Three registration passes run per invocation:
 
 ``obs``/``oper`` Books
-    :meth:`~sotodlib.io.imprinter.Imprinter.update_bookdb_from_g3tsmurf`, once
+    :meth:`~sotodlib.io.imprinter.Imprinter.update_bookdb_from_l2`, once
     per tel tube.  For each Level 2 observation in the window it looks for
     observations on *other* configured ``stream_id``\ s that overlap it by at
     least ``min_overlap`` (30 s).  Mutually overlapping observations are
@@ -686,7 +686,7 @@ after the fact.
 Staleness and stuck-stream handling is governed by ``--delay_warning``
 (default 3 h) and ``--delay_error`` (default 6 h).  If the finalization time
 falls behind "now" by more than these, the script warns and then raises — a
-stale G3tSmurf or HK database is treated as a hard error, because continuing
+stale L2Archive or HK database is treated as a hard error, because continuing
 would plan Books over incomplete data.  The same thresholds apply to
 individual observations with no stop time: after ``delay_warning`` the script
 checks whether the same slot has started streaming again and, if so, forces
@@ -697,7 +697,7 @@ that one broken tube does not stop the others, and re-raised together at the
 end.
 
 Its Prefect deployment is cron'd to follow that node's
-``update_g3tsmurf_db``, with an ``update_delay`` larger than the argparse
+``update_l2_archive``, with an ``update_delay`` larger than the argparse
 default so a missed run is repaired by the next one, and with
 ``--use-monitor`` where InfluxDB reporting is wanted.  A node whose Level 2 transfers arrive in bursts may need
 ``delay_error`` raised above the 6 h default to avoid spurious failures.
@@ -715,7 +715,7 @@ default so a missed run is repaired by the next one, and with
 .. note::
 
     ``update_book_plan`` takes ``--config`` as an *option*, while
-    ``make_book`` and ``update_g3tsmurf_db`` take the config as a
+    ``make_book`` and ``update_l2_archive`` take the config as a
     *positional* argument and ``cleanup_level2`` takes a platform name
     instead.  This inconsistency is historical, and it only affects command
     line use: the Prefect deployments call ``main()`` directly, so every
@@ -818,7 +818,7 @@ built on :class:`sotodlib.io.datapkg_completion.DataPackaging`:
 1. **Completion check** (always).
    :meth:`~sotodlib.io.datapkg_completion.DataPackaging.make_timecode_complete`
    is an aggressive self-repair pass: re-index any files on disk missing from
-   G3tSmurf, force-complete dangling observations, register any Level 2
+   L2Archive, force-complete dangling observations, register any Level 2
    observations that never made it into a Book (falling back to single-wafer
    registration), bind anything still ``UNBOUND``, run the autofixer over
    anything ``FAILED``, force the timecode final if a server was off, and
@@ -971,7 +971,7 @@ matched:
      - Stale files in the staging directory from an interrupted run.  Clear
        and rebind.
    * - ``MissingReadoutIDError``
-     - SMuRF was not set up for science observations, or G3tSmurf indexing is
+     - SMuRF was not set up for science observations, or L2Archive indexing is
        wrong.  Drop the offending Level 2 observation from the Book and
        re-register; if every observation is affected, ``WONT_BIND``.
    * - ``ObsBookTooShort``
@@ -1022,8 +1022,8 @@ autofixable:
                                     min_ctime, max_ctime)
         imprint.register_book(rsets[0], commit=True)
 
-"G3tSMURF + HK databases are stale"
-    Not a Book problem: ``update_g3thk_database`` or ``update_g3tsmurf_db``
+"L2Archive + HK databases are stale"
+    Not a Book problem: ``update_g3thk_database`` or ``update_l2_archive``
     has stopped running, or suprsync has stopped transferring.  Fix the
     upstream job; ``update_book_plan`` will catch up on its own.
 

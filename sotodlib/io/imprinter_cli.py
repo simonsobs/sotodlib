@@ -354,16 +354,16 @@ class BadTimeSamples(BookError):
                 return ## simple fix complete
 
         ## if any observations are over the limit, double check it's not a 
-        ## SMURF database error 
+        ## L2Archive database error 
         dropped_oids = [k for k,x in self.dropped.items() 
                         if x>self.max_drops_to_fix]
-        g3session, SMURF = self.imprint.get_g3tsmurf_session(
+        l2_session, l2_archive = self.imprint.get_l2_session(
             return_archive=True
         )
         for oid in dropped_oids:
             print(f"Updating Level 2 observations for {oid}")
-            obs = SMURF.get_observation(oid, g3session)
-            SMURF.update_observation_files(obs, g3session, force=True)
+            obs = l2_archive.get_observation(oid, l2_session)
+            l2_archive.update_observation_files(obs, l2_session, force=True)
 
         utils.set_book_rebind(self.imprint, self.book)
         try:
@@ -460,11 +460,11 @@ class TimingCounterError(BookError):
         return  f"{self.book.bid} has bad counter statistics"
     
     def fix_book(self):
-        g3session, SMURF = self.imprint.get_g3tsmurf_session(
+        l2_session, l2_archive = self.imprint.get_l2_session(
             return_archive=True
         )
 
-        obsdb = self.imprint.get_g3tsmurf_obs_for_book(self.book)
+        obsdb = self.imprint.get_l2_obs_for_book(self.book)
         for obs_id, obs in obsdb.items():
             ## if this was tagged correctly at level 2, ready to bind
             if "bad" == obs.tag.split(',')[1]:
@@ -472,8 +472,8 @@ class TimingCounterError(BookError):
             # otherwise, try and tag it correctly
             print(f"Updating level 2 files and observation for {obs_id}")
             for db_file in obs.files:
-                SMURF.add_file(db_file.name, g3session, overwrite=True)
-            SMURF.update_observation_files(obs, g3session, force=True)
+                l2_archive.add_file(db_file.name, l2_session, overwrite=True)
+            l2_archive.update_observation_files(obs, l2_session, force=True)
             assert "bad" == obs.tag.split(',')[1], "level 2 file is not reporting bad counters"
 
         # bad timing books can't be multiwafer
