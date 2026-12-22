@@ -95,7 +95,7 @@ def preprocess_tod(configs: Union[str, dict],
                    verbosity: int = 0,
                    compress: bool = False,
                    overwrite: bool = False,
-                   db_exist: bool | None = None,
+                   group_done: bool | None = None,
                   ):
     """Meant to be run as part of a batched script, this function calls the
     preprocessing pipeline a specific Observation ID and group combination
@@ -117,7 +117,7 @@ def preprocess_tod(configs: Union[str, dict],
         Whether or not to compress the preprocessing h5 files.
     overwrite : bool
         If True, overwrite contents of temporary h5 files.
-    db_exist : bool or None
+    group_done : bool or None
         Whether the db already has an entry for this group. If None, the db is
         opened to check.
 
@@ -145,7 +145,7 @@ def preprocess_tod(configs: Union[str, dict],
         overwrite=overwrite,
         save_archive=False,
         compress=compress,
-        db_init_exist=db_exist,
+        init_group_done=group_done,
     )
 
     return out_dict, errors
@@ -305,7 +305,7 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                 compress=compress,
                 overwrite=overwrite,
                 # groups already in the db were dropped from the run list
-                db_exist=False,
+                group_done=False,
             )
         )
         futures_dict[futures[-1]] = (r[0], r[1])

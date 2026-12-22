@@ -33,8 +33,8 @@ def multilayer_preprocess_tod(obs_id: str,
                               verbosity: int = 0,
                               compress: bool = False,
                               overwrite: bool = False,
-                              db_init_exist: Optional[bool] = None,
-                              db_proc_exist: Optional[bool] = None):
+                              init_group_done: Optional[bool] = None,
+                              proc_group_done: Optional[bool] = None):
     """Meant to be run as part of a batched script, this function calls the
     preprocessing pipeline a specific Observation ID and group combination
     and saves the results in the ManifestDb specified in the configs.
@@ -57,7 +57,7 @@ def multilayer_preprocess_tod(obs_id: str,
         Whether or not to compress the preprocessing h5 files.
     overwrite : bool
          If True, overwrite contents of temporary h5 files.
-    db_init_exist, db_proc_exist : bool or None
+    init_group_done, proc_group_done : bool or None
         Whether each db already has an entry for this group. If None, the db is
         opened to check.
 
@@ -90,8 +90,8 @@ def multilayer_preprocess_tod(obs_id: str,
         overwrite=overwrite,
         save_archive=False,
         compress=compress,
-        db_init_exist=db_init_exist,
-        db_proc_exist=db_proc_exist,
+        init_group_done=init_group_done,
+        proc_group_done=proc_group_done,
     )
 
     return out_dict_init, out_dict_proc, errors
@@ -400,10 +400,10 @@ def _main(executor: Union["MPICommExecutor", "ProcessPoolExecutor"],
                 verbosity=verbosity,
                 compress=compress,
                 overwrite=overwrite,
-                db_init_exist=(init_db is not None and
-                               pp_util.db_has_group(init_db, r[0], group_by, r[1])),
+                init_group_done=(init_db is not None and
+                                 pp_util.db_has_group(init_db, r[0], group_by, r[1])),
                 # groups already in the proc db were dropped from the run list
-                db_proc_exist=False,
+                proc_group_done=False,
             )
         )
 
