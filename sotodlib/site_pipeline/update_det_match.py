@@ -290,11 +290,6 @@ def run_match(runner: Runner, detset: str) -> bool:
 
     obs_id = obs_ids[0]
 
-    book_dir = os.path.dirname(runner.ctx.obsfiledb.get_files(obs_id)[detset][0][0])
-    book_idx_file = os.path.join(book_dir, 'M_index.yaml')
-    with open(book_idx_file, 'r') as f:
-        book_idx = yaml.safe_load(f)
-
     aman = runner.ctx.get_meta(obs_id, ignore_missing=True)
     finished_detsets = set([os.path.splitext(f)[0] for f in os.listdir(runner.match_dir)])
     new_detsets = []
