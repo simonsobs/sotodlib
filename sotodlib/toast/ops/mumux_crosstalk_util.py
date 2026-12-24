@@ -278,7 +278,10 @@ def chi_simulated_obs(focalplane, dets, alpha, tol, collision):
                     # Get resonator frequency
                     freq_subset.append(m.iloc[ind]["freq_mhz"])
                     # Get other helpful variables
-                    is_north_subset.append(m.iloc[ind]["is_north"])
+                    if isinstance(m.iloc[ind]["is_north"], (bool, np.bool_)):
+                        is_north_subset.append("N" if m.iloc[ind]["is_north"] else "S")
+                    else:
+                        is_north_subset.append(m.iloc[ind]["is_north"])
                     mux_band_subset.append(m.iloc[ind]["mux_band"])
                     bond_pad_subset.append(m.iloc[ind]["bond_pad"])
                 else:
