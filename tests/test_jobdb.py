@@ -180,6 +180,31 @@ class TestBasic(unittest.TestCase):
         self.assertTrue(first.isdisjoint(second))
         self.assertEqual(first | second, set(job_ids))
 
+    def test_27_unreleased_locks(self):
+        """Locks that locked() fails to release are released by the next lock()."""
+        from unittest import mock
+        jdb = jobdb.JobManager(sqlite_file=':memory:')
+        job = jdb.create_job('x', tags={'a': 1})
+        other = jdb.create_job('x', tags={'a': 2})
+        with mock.patch.object(jdb, 'unlock', side_effect=RuntimeError('disk I/O')):
+            with self.assertRaises(RuntimeError):
+                with jdb.locked(job) as j:
+                    j.jstate = 'done'
+        self.assertIsNotNone(jdb.get_jobs(job_id=[job.id])[0].lock)
+
+        # another owner's lock on the same job is left alone
+        jdb.lock(other, owner='someone else')
+        jdb._unreleased[other.id] = jdb._lockstr()
+
+        with jdb.locked(job) as j:
+            self.assertIsNotNone(j)
+            j.jstate = 'done'
+        result = jdb.get_jobs(job_id=[job.id])[0]
+        self.assertIsNone(result.lock)
+        self.assertEqual(result.jstate, jobdb.JState.done)
+        self.assertEqual(jdb.get_jobs(job_id=[other.id])[0].lock_owner,
+                         'someone else')
+
     def test_30_resource(self):
         jdb = jobdb.JobManager(sqlite_file=':memory:')
 
