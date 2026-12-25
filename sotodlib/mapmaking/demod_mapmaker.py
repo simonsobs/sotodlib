@@ -601,7 +601,7 @@ def make_demod_map(context, obslist, noise_model, info,
     from ..preprocess import preprocess_util
     #context = core.Context(context)
     if L is None:
-        L = preprocess_util.init_logger("Demod filterbin mapmaking")
+        L = preprocess_util.init_logger("make_demod_map", verbosity=verbose)
     pre = "" if tag is None else tag + " "
     if comm.rank == 0: L.info(pre + "Initializing equation system")
     mapmaker = setup_demod_map(noise_model, shape=shape, wcs=wcs, nside=nside,
