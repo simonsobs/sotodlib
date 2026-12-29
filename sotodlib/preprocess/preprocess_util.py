@@ -1066,6 +1066,31 @@ def multilayer_load_and_preprocess_sim(obs_id, configs_init, configs_proc,
             raise ValueError('Dependency check between configs failed.')
 
 
+def db_has_group(db, obs_id, group_by, group):
+    """Check whether a preprocess ManifestDb has an entry for a group.
+
+    Arguments
+    ----------
+    db : ManifestDb
+        Preprocessing database.
+    obs_id : str
+        Obs id to look up.
+    group_by : list of str
+        The list of keys used to group the detectors.
+    group : list
+        The value of each ``group_by`` key.
+
+    Returns
+    -------
+    bool
+        True if the entry is found.
+    """
+    params = {'obs:obs_id': obs_id}
+    for gb, g in zip(group_by, group):
+        params[f'dets:{gb}'] = str(g)
+    return len(db.inspect(params)) > 0
+
+
 def find_db(obs_id, configs, dets, context=None, logger=None):
     """This function checks if the manifest db from
     a config file exists and searches if it contains
@@ -1098,20 +1123,14 @@ def find_db(obs_id, configs, dets, context=None, logger=None):
     if context is None:
         context = core.Context(configs["context_file"])
     group_by = np.atleast_1d(configs['subobs'].get('use', 'detset'))
-    cur_groups = [list(np.fromiter(dets.values(), dtype='<U32'))]
-    dbexist = True
+    group = list(dets.values())
+    dbexist = False
     if os.path.exists(configs['archive']['index']):
         db = core.metadata.ManifestDb(configs['archive']['index'])
-        dbix = {'obs:obs_id':obs_id}
-        for gb, g in zip(group_by, cur_groups[0]):
-            dbix[f'dets:{gb}'] = g
-        if len(db.inspect(dbix)) == 0:
-            dbexist = False
-            logger.debug(f"Entry {dbix} not found in {configs['archive']['index']}")
-        else:
-            logger.debug(f"Entry {dbix} found in {configs['archive']['index']}")
-    else:
-        dbexist = False
+        dbexist = db_has_group(db, obs_id, group_by, group)
+        db.conn.close()
+        logger.debug(f"Entry {obs_id}: {group} {'' if dbexist else 'not '}found "
+                     f"in {configs['archive']['index']}")
 
     return dbexist
 
@@ -1349,7 +1368,8 @@ def cleanup_obs(obs_id, policy_dir, errlog, configs, context=None,
 def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
                          logger=None, overwrite=False, save_archive=False,
                          save_proc_aman=True, compress=False,
-                         skip_missing=False, ignore_cfg_check=False):
+                         skip_missing=False, ignore_cfg_check=False,
+                         init_group_done=None, proc_group_done=None):
     """
     This function is expected to receive a single obs_id, and dets dictionary.
     The dets dictionary must match the grouping specified in the preprocess
@@ -1399,6 +1419,12 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
     ignore_cfg_check : bool
         If True, do not attempt to validate that configs_init is the same as the config
         used to create the existing init db when running ``multilayer_load_and_preprocess``.
+    init_group_done : bool or None
+        Whether the caller knows this group to be already in the init db. If None,
+        open the db to check. Ignored if overwrite is True.
+        Batch scripts pass it so that workers do not open a db that is being written.
+    proc_group_done : bool or None
+        Same as ``init_group_done`` for the proc db.
 
     Returns
     -------
@@ -1458,11 +1484,12 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
         logger.error(f"Get configs/context failed for {obs_id}: {group}\n{errmsg}\n{tb}")
         return None, None, None, (PreprocessErrors.MetaDataError, errmsg, tb)
 
-    db_init_exist = find_db(obs_id, configs_init, dets, logger=logger)
-    if configs_proc is not None:
-        db_proc_exist = find_db(obs_id, configs_proc, dets, logger=logger)
-    else:
-        db_proc_exist = False
+    if init_group_done is None:
+        init_group_done = find_db(obs_id, configs_init, dets, logger=logger)
+    if configs_proc is None:
+        proc_group_done = False
+    elif proc_group_done is None:
+        proc_group_done = find_db(obs_id, configs_proc, dets, logger=logger)
 
     # Skip entries not in either db if the db exists but entry is not found.
     # Setting overwrite to True will bypass this and re-run.
@@ -1470,7 +1497,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
         # init db exists but entry not in init db
         if (
             os.path.exists(configs_init['archive']['index'])
-            and not db_init_exist
+            and not init_group_done
         ):
             logger.warning(f"{obs_id}: {group} not found in init db and skip missing={skip_missing}")
             return None, None, None, (PreprocessErrors.SkipMissingError, None, None)
@@ -1478,19 +1505,19 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
         if (
             configs_proc is not None
             and os.path.exists(configs_proc['archive']['index'])
-            and not db_proc_exist
+            and not proc_group_done
         ):
             logger.warning(f"{obs_id}: {group} not found in proc db and skip missing={skip_missing}")
             return None, None, None, (PreprocessErrors.SkipMissingError, None, None)
 
     # Cannot run if proc db exists but init db does not
-    if db_proc_exist and not db_init_exist and not overwrite:
+    if proc_group_done and not init_group_done and not overwrite:
         logger.error("loading from proc db requires init db if overwrite is False")
         return None, None, None, (PreprocessErrors.NoInitDbError, None, None)
 
     # Load first layer only
     if not overwrite:
-        if db_init_exist and not db_proc_exist:
+        if init_group_done and not proc_group_done:
             out_dict_init = None
             try:
                 # need unrestricted proc aman for second layer
@@ -1512,7 +1539,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
                 return aman, out_dict_init, None, (PreprocessErrors.LoadSuccess, None, None)
 
         # Load first and second layer
-        elif db_init_exist and db_proc_exist:
+        elif init_group_done and proc_group_done:
             try:
                 logger.info(f"Loading and applying preprocessing for both dbs on {obs_id}:{group}")
                 aman = multilayer_load_and_preprocess(obs_id=obs_id, dets=dets, configs_init=configs_init,
@@ -1526,7 +1553,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
                 return None, None, None, (PreprocessErrors.MultilayerPipelineLoadError, errmsg, tb)
 
     # Run first layer
-    if not db_init_exist or overwrite:
+    if not init_group_done or overwrite:
         try:
             logger.info(f"Generating new init db entry for {obs_id}: {group}")
             pipe_init = Pipeline(configs_init["process_pipe"],
@@ -1587,7 +1614,7 @@ def preproc_or_load_group(obs_id, configs_init, dets, configs_proc=None,
             return aman, out_dict_init, None, (None, None, None)
 
     # Run second layer
-    if (not db_proc_exist or overwrite) and configs_proc is not None:
+    if (not proc_group_done or overwrite) and configs_proc is not None:
         try:
             logger.info(f"Generating new proc db entry for {obs_id}: {group}")
             init_fields = aman.preprocess._fields.copy()

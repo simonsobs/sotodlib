@@ -45,9 +45,9 @@ Data packaging
 --------------
 
 Six elements make up the Level 2 to Level 3 "data packaging" pipeline:
-``update_g3thk_database``, ``update_g3tsmurf_db``, ``update_book_plan``,
+``update_g3thk_database``, ``update_l2_archive``, ``update_book_plan``,
 ``make_book``, ``update_librarian`` and ``cleanup_level2``.  They share the
-G3tSmurf, G3tHk and Imprinter databases of a DAQ node and must be run in that
+L2Archive, G3tHk and Imprinter databases of a DAQ node and must be run in that
 order; at the site they run as Prefect deployments rather than from the
 command line.  They are documented together on the
 :ref:`Data Packaging <data-packaging>` page, which covers the Book model,
@@ -55,7 +55,7 @@ the shared configuration files, the command line arguments for each script,
 how the pipeline is deployed, and how to recover from failed Books.
 
 Quick links: :ref:`update_g3thk_database <dpkg-update-g3thk-database>` |
-:ref:`update_g3tsmurf_db <dpkg-update-g3tsmurf-db>` |
+:ref:`update_l2_archive <dpkg-update-l2-archive>` |
 :ref:`update_book_plan <dpkg-update-book-plan>` |
 :ref:`make_book <dpkg-make-book>` |
 :ref:`update_librarian <dpkg-update-librarian>` |
@@ -347,7 +347,7 @@ Detector and Readout ID Mapping
 
 These processes are interrelated and use a combination of the DetMap software
 package and sotodlib. The two scripts below are designed to use the same config
-files for simplicity and can be run with the level 2 G3tSmurf setup. The
+files for simplicity and can be run with the L2Archive setup. The
 resulting ManifestDbs should work for both level 2 and level 3 SMuRf data. 
 
 make_det_info_wafer

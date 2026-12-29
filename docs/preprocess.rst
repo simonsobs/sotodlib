@@ -164,6 +164,8 @@ and databases.
 
 .. autofunction:: sotodlib.preprocess.preprocess_util.get_preprocess_db
 
+.. autofunction:: sotodlib.preprocess.preprocess_util.db_has_group
+
 .. autofunction:: sotodlib.preprocess.preprocess_util.swap_archive
 
 .. autofunction:: sotodlib.preprocess.preprocess_util.load_preprocess_det_select

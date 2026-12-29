@@ -13,7 +13,7 @@ in order and runs up to three operations per timecode, all built on
 
 1. **Completion check** -- always runs. ``make_timecode_complete`` is an
    aggressive self-repair pass: re-index files on disk that are missing from
-   G3tSmurf, force-complete dangling level 2 observations, register level 2
+   L2Archive, force-complete dangling level 2 observations, register level 2
    observations that never made it into a Book (falling back to single-wafer
    registration), bind anything still UNBOUND, autofix anything FAILED, force
    the timecode final if a server was off, and register the hk/smurf/stray

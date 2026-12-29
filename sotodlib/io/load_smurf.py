@@ -24,12 +24,12 @@ from .datapkg_utils import load_configs, walk_files, just_suprsync
 from .g3thk_db import G3tHk, HKFiles, HKAgents, HKFields
 from .g3thk_utils import pysmurf_monitor_control_list
 
-from sotodlib.io.g3tsmurf_db import (
+from sotodlib.io.l2_archive_db import (
     Base,
     TimeCodes,
     SupRsyncType,
     Finalize,
-    Observations,
+    L2Observations,
     Tags,
     Files,
     Tunes,
@@ -42,6 +42,9 @@ from sotodlib.io.g3tsmurf_db import (
 
 Session = sessionmaker()
 num_bias_lines = 16
+
+# Name of the special Finalize row that holds the L2Archive update time
+L2_ARCHIVE_FINALIZE_AGENT = "L2Archive"
 
 
 """
@@ -177,7 +180,7 @@ def _file_has_end_frames(filename):
     return ended
 
 
-class G3tSmurf:
+class L2Archive:
     def __init__(
         self,
         archive_path,
@@ -190,7 +193,7 @@ class G3tSmurf:
         make_db=False,
     ):
         """
-        Class to manage a smurf data archive.
+        Class to manage a level 2 data archive.
 
         Args
         -----
@@ -259,9 +262,9 @@ class G3tSmurf:
     def _start_finalization(self, session):
         """Initialize finalization rows if they are not in the database yet"""
         session = self.Session()
-        row = session.query(Finalize).filter(Finalize.agent == "G3tSMURF").one_or_none()
+        row = session.query(Finalize).filter(Finalize.agent == L2_ARCHIVE_FINALIZE_AGENT).one_or_none()
         if row is None:
-            session.add(Finalize(agent="G3tSMURF", time=1.6e9))
+            session.add(Finalize(agent=L2_ARCHIVE_FINALIZE_AGENT, time=1.6e9))
             session.commit()
         for server in self.finalize.get("servers", []):
             for x in ["smurf-suprsync", "timestream-suprsync"]:
@@ -281,12 +284,12 @@ class G3tSmurf:
     @classmethod
     def from_configs(cls, configs, **kwargs):
         """
-        Create a G3tSmurf instance from a configs dictionary or yaml file
+        Create an L2Archive instance from a configs dictionary or yaml file
         example configuration file will all relevant entries::
 
 
             data_prefix : "/path/to/daq-node/"
-            g3tsmurf_db: "/path/to/g3tsmurf.db"
+            l2_archive_db: "/path/to/l2_archive.db"
             g3thk_db: "/path/to/g3hk.db"
 
             finalization:
@@ -299,19 +302,19 @@ class G3tSmurf:
                       pysmurf-monitor: "monitor-so2" ## instance-id
 
         The HK and finalization entries in the configuration are required for
-        maintaining the g3tsmurf database but not for simply accessing or
+        maintaining the L2Archive database but not for simply accessing or
         querying information.
 
         Args
         -----
-        configs - dictionary containing `data_prefix` and `g3tsmurf_db` keys
+        configs - dictionary containing `data_prefix` and `l2_archive_db` keys
         """
         if isinstance(configs, str):
             configs = load_configs(configs)
 
         return cls(
             os.path.join(configs["data_prefix"], "timestreams"),
-            configs["g3tsmurf_db"],
+            configs["l2_archive_db"],
             meta_path=os.path.join(configs["data_prefix"], "smurf"),
             db_args=configs.get("db_args", {}),
             finalize=configs.get("finalization", {}),
@@ -347,13 +350,13 @@ class G3tSmurf:
     @property
     def last_db_update(self):
         with self.Session() as session:
-            t = session.query(Finalize).filter(Finalize.agent == "G3tSMURF").one().time
+            t = session.query(Finalize).filter(Finalize.agent == L2_ARCHIVE_FINALIZE_AGENT).one().time
         return t
 
     @last_db_update.setter
     def last_update(self, time):
         with self.Session() as session:
-            agent = session.query(Finalize).filter(Finalize.agent == "G3tSMURF").one()
+            agent = session.query(Finalize).filter(Finalize.agent == L2_ARCHIVE_FINALIZE_AGENT).one()
             agent.time = time
             session.commit()
 
@@ -363,8 +366,8 @@ class G3tSmurf:
         """
         if session is None:
             session = self.Session()
-        return session.query(Observations).filter(
-            Observations.obs_id==obs_id
+        return session.query(L2Observations).filter(
+            L2Observations.obs_id==obs_id
         ).one_or_none()
 
     def add_file(self, path, session, overwrite=False):
@@ -974,12 +977,12 @@ class G3tSmurf:
 
         # Check if observation exists already
         obs = (
-            session.query(Observations)
+            session.query(L2Observations)
             .filter(
-                Observations.obs_id == obs_id,
-                Observations.stream_id == stream_id,
-                Observations.action_name == action_name,
-                Observations.action_ctime == action_ctime,
+                L2Observations.obs_id == obs_id,
+                L2Observations.stream_id == stream_id,
+                L2Observations.action_name == action_name,
+                L2Observations.action_ctime == action_ctime,
             )
             .one_or_none()
         )
@@ -1022,7 +1025,7 @@ class G3tSmurf:
                     break
 
             # Build Observation
-            obs = Observations(
+            obs = L2Observations(
                 obs_id=obs_id,
                 timestamp=session_id,
                 action_ctime=action_ctime,
@@ -1477,7 +1480,7 @@ class G3tSmurf:
 
         agent_list = session.query(Finalize).all()
         for agent in agent_list:
-            if agent.agent == "G3tSMURF":
+            if agent.agent == L2_ARCHIVE_FINALIZE_AGENT:
                 continue
             db_field = (
                 HK.session.query(HKFields).join(HKAgents)
@@ -1505,7 +1508,7 @@ class G3tSmurf:
                     )
                 max_time = max(data[db_field.field][1][x])
             else:
-                #make sure we don't get ahead of the g3tsmurf updates
+                #make sure we don't get ahead of the L2Archive updates
                 max_time = min([update_time, db_field.max_val])
             agent.time = max_time
 
@@ -1615,7 +1618,7 @@ class G3tSmurf:
 
         Args
         -----
-        session : G3tSmurf session connection
+        session : L2Archive session connection
         min_time : int of float
             minimum time for for indexing
         max_time : int, float, or None
@@ -1665,7 +1668,7 @@ class G3tSmurf:
 
         Args
         -----
-        session : G3tSmurf session connection
+        session : L2Archive session connection
         min_time : int of float
             minimum time for indexing
         max_time : int, float, or None
@@ -1693,7 +1696,7 @@ class G3tSmurf:
 
         Args
         -----
-        session : G3tSmurf session connection
+        session : L2Archive session connection
         min_time : int or float
             minimum time for indexing
         max_time : int, float, or None
@@ -1804,7 +1807,7 @@ class G3tSmurf:
 
     def find_missing_files(self, timecode, session=None):
         """create a list of files in the timecode folder that are not in the
-        g3tsmurf database
+        L2Archive database
         
         Arguments
         ----------
@@ -1812,7 +1815,7 @@ class G3tSmurf:
 
         Returns
         --------
-        missing (list): list of file paths that are not in the g3tsmurf database
+        missing (list): list of file paths that are not in the L2Archive database
         """
         if session is None:
             session = self.Session()
@@ -1829,7 +1832,7 @@ class G3tSmurf:
         return missing
 
     def find_missing_files_from_obs(self, timecode, session=None):
-        """create a list of files in the g3tsmurf database that do not have an
+        """create a list of files in the L2Archive database that do not have an
         assigned level 2 observation ID
         
         Arguments
@@ -2276,8 +2279,8 @@ class SmurfStatus:
             time : (timestamp)
                 Time at which you want the rogue status
                 Assumed to be in UTC unless specified
-            archive : (G3tSmurf instance)
-                The G3tSmurf archive to use to find the status
+            archive : (L2Archive instance)
+                The L2Archive archive to use to find the status
             show_pb : (bool)
                 Turn on or off loading progress bar
             stream_id : (string)
@@ -2414,7 +2417,7 @@ def get_channel_mask(
 
     status : SmurfStatus instance
         Status to use to generate channel loading mask
-    archive : G3tSmurf instance
+    archive : L2Archive instance
         Archive used to search for channel names / frequencies
     ignore_missing : bool
         If true, will not raise errors if a requested channel is not found
@@ -2468,13 +2471,13 @@ def get_channel_mask(
                     if channel is None:
                         if not ignore_missing:
                             raise ValueError(
-                                f"channel {ch} not found in G3tSmurf Archive"
+                                f"channel {ch} not found in L2Archive"
                             )
                         continue
                     b, c = channel.band, channel.channel
                 else:
                     raise ValueError(
-                        "Need G3tSmurf Archive to pass channel names"
+                        "Need an L2Archive to pass channel names"
                     )
 
                 idx = status.mask_inv[b, c]
@@ -2524,10 +2527,10 @@ def _get_tuneset_channel_names(status, ch_map, archive):
             .one_or_none()
         )
         if tune is None:
-            logger.warning(f"Tune file {tune_file} not found in G3tSmurf archive")
+            logger.warning(f"Tune file {tune_file} not found in L2Archive archive")
             return None
         if tune.tuneset is None:
-            logger.warning(f"Tune file {tune_file} has no TuneSet in G3tSmurf archive")
+            logger.warning(f"Tune file {tune_file} has no TuneSet in L2Archive archive")
             return None
     else:
         logger.info("Tune information not in SmurfStatus, using most recent Tune")
@@ -2540,7 +2543,7 @@ def _get_tuneset_channel_names(status, ch_map, archive):
             logger.warning("Most recent Tune does not exist")
             return None
         if tune.tuneset is None:
-            logger.warning(f"Tune file {tune.name} has no TuneSet in G3tSmurf archive")
+            logger.warning(f"Tune file {tune.name} has no TuneSet in L2Archive archive")
             return None
 
     bands, channels, names = zip(
@@ -2587,7 +2590,7 @@ def get_channel_info(
     archive=None,
     det_axis="dets",
 ):
-    """Create the Channel Info Section of a G3tSmurf AxisManager
+    """Create the Channel Info Section of an L2Archive AxisManager
 
     This function returns an AxisManager with the following properties::
 
@@ -2606,8 +2609,8 @@ def get_channel_info(
     status : SmurfStatus instance
     mask : bool or int array
         mask to select which channels to use (and possibly re-order them)
-    archive : G3tSmurf instance (optionl)
-        G3tSmurf instance for looking for tunes/tunesets
+    archive : L2Archive instance (optionl)
+        L2Archive instance for looking for tunes/tunesets
 
     Returns
     --------
@@ -2794,7 +2797,7 @@ def load_file(
       load_primary : bool
           If true, loads the primary data fields, old .g3 files may not have
           these fields.
-      archive : a G3tSmurf instance (optional)
+      archive : an L2Archive instance (optional)
       status : a SmurfStatus Instance if we don't want to use the one from the
           first file
       det_axis : str

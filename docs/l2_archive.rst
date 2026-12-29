@@ -1,17 +1,17 @@
 .. py:module:: sotodlib.io.load_smurf 
 
-=========
-G3tSMuRF 
-=========
+===========================
+Level 2 Archive (L2Archive)
+===========================
 
-G3tSmurf is primarily a database building system for indexing the smurf
+L2Archive is primarily a database building system for indexing the smurf
 timestreams and ancillary smurf data to produce the tables necessary for Context
 and the rest of sotodlib. It also includes data loading functionality. The most
-general SO user will not interact much with G3tSmurf, it will build the ObsDb,
+general SO user will not interact much with L2Archive, it will build the ObsDb,
 ObsFileDb, and DetDb databases in the background. These will used to load data through
 Context. Those working closely with laboratory, level 1, or level 2 site data
 will likely be interacting with the databases more directly and/or using the
-G3tSmurf loaders. 
+L2Archive loaders. 
 
 
 Data Loading 
@@ -30,45 +30,45 @@ The **load_file** function only requires the filename or a list of file names::
     aman = load_file(filename)
 
 Loading with this method is recommended for work directly on SMuRF servers but
-**if databases are accessible** it is recommended that :ref:`G3tSmurf database
-loads<g3tsmurf-load-section>` be used instead.
+**if databases are accessible** it is recommended that :ref:`L2Archive database
+loads<l2archive-load-section>` be used instead.
 
 .. autofunction:: load_file
 
-.. _g3tsmurf-load-section:
+.. _l2archive-load-section:
 
-Loading with G3tSmurf
-=====================
+Loading with L2Archive
+======================
 
 To load data with database information we first have to instantiate
-our G3tSmurf object. This is most easily done using a YAML configuration file
+our L2Archive object. This is most easily done using a YAML configuration file
 because those are easily shared between people. The configuration file requires
 two keys::
 
     data_prefix: "/path/to/data"
-    g3tsmurf_db: "/path/to/database.db"
+    l2_archive_db: "/path/to/database.db"
 
 This configuration file is set up so that other keys, such as a HWP prefixes or
-HK prefixes could also be added. With a config file, you connect to the G3tSmurf
+HK prefixes could also be added. With a config file, you connect to the L2Archive
 database as::
 
-    SMURF = G3tSmurf.from_configs("configs.yaml")
+    l2_archive = L2Archive.from_configs("configs.yaml")
 
 Without a configuration file, you can directly pass the required paths::
     
-    SMURF = G3tSmurf(archive_path='/path/to/data/timestreams/',
-                     meta_path='/path/to/data/smurf/,
-                     db_path='/path/to/database.db')
+    l2_archive = L2Archive(archive_path='/path/to/data/timestreams/',
+                           meta_path='/path/to/data/smurf/,
+                           db_path='/path/to/database.db')
 
 From here we can load files, time ranges, or find individual observations. 
 
 Load a file with database information for the readout channel names::
 
-    aman = load_file(filename, archive=SMURF)
+    aman = load_file(filename, archive=l2_archive)
     
 
 .. warning::
-    The SMURF.load_data function no longer has complete functionality 
+    The L2Archive.load_data function no longer has complete functionality 
     compared to load_file. Use load_file where possible. The example below shows
     how to use load_file to load a complete observation.
 
@@ -77,17 +77,17 @@ other specific actions being run, we can search the Observation
 table. Here is an example of finding the first Observation after a specific
 ctime::
 
-    session = SMURF.Session()
-    obs = session.query(Observations).filter(
-        Observations.timestamp > my_ctime
+    session = l2_archive.Session()
+    obs = session.query(L2Observations).filter(
+        L2Observations.timestamp > my_ctime
     )
-    obs = obs.order_by(Observations.start).first()
-    aman = load_file( [f.name for f in obs.files], archive=SMURF )
+    obs = obs.order_by(L2Observations.start).first()
+    aman = load_file( [f.name for f in obs.files], archive=l2_archive )
     
 These queries are built using
 `SQLAlchemy <https://docs.sqlalchemy.org/en/14/orm/tutorial.html#querying>`_
 commands and can filter on any of the columns in the
-:ref:`Observations<g3tsmurf-tables-section>` table.
+:ref:`L2Observations<l2archive-tables-section>` table.
 
 
 Channel Masks on Load
@@ -106,10 +106,10 @@ that list will be in the returned AxisManager. The documentation for
 
 .. _aman-section:
 
-G3tSmurf AxisManagers
-=====================
+Level 2 SMuRF AxisManagers
+==========================
 
-AxisManagers loaded with G3tSmurf will all have the form::
+AxisManagers loaded with L2Archive will all have the form::
 
     Axes:
         samps -- samples in the data
@@ -198,19 +198,19 @@ metadata searches are done through the action folders and their produced
 timestreams.
 
 
-.. _g3tsmurf-update-section:
+.. _l2archive-update-section:
 
 Database Creation and Update Script
 ====================================
 
 Keeping the databases updated requires a little care when we are building
 databases while data is actively being taken. To assist with this there is
-an **update_g3tsmurf_db.py** script saved within the 
+an **update_l2_archive.py** script saved within the 
 **sotodlib.site_pipeline** folder. This script requires config file that is the
-same as an expanded version of the one used for connecting to the G3tSmurf database::
+same as an expanded version of the one used for connecting to the L2Archive database::
 
     data_prefix : "/path/to/daq-node/"
-    g3tsmurf_db: "/path/to/g3tsmurf.db"
+    l2_archive_db: "/path/to/l2_archive.db"
     g3thk_db: "/path/to/g3hk.db"
 
 
@@ -232,30 +232,30 @@ the database file in order to perform updates.
 The command line arguments, the meaning of each configuration key, and the
 role this script plays in the wider Level 2 to Level 3 pipeline are documented
 on the :ref:`Data Packaging <data-packaging>` page; see
-:ref:`update_g3tsmurf_db <dpkg-update-g3tsmurf-db>` in particular.  The
+:ref:`update_l2_archive <dpkg-update-l2-archive>` in particular.  The
 companion script for the housekeeping database is
 :ref:`update_g3thk_database <dpkg-update-g3thk-database>`.
 
 
-Utilities with G3tSmurf
-------------------------
+Utilities with L2Archive
+-------------------------
 
 File System Searches
 ====================
 Several of the generators used in the database indexing could be useful for
 building search functions off the same file set.
-**G3tSmurf.search_metadata_actions** and **G3tSmurf.search_metadata_files** are
+**L2Archive.search_metadata_actions** and **L2Archive.search_metadata_files** are
 generators which can be used in loops to easily page through either actions or
 files. For Example::
 
-    def find_last_action(SMURF, my_action, max_ctime=None):
-        for action, ctime, path in SMURF.search_metadata_actions(self,
+    def find_last_action(l2_archive, my_action, max_ctime=None):
+        for action, ctime, path in l2_archive.search_metadata_actions(self,
                         max_ctime=max_ctime, reverse = True):
             if action == my_action:
                 return action, ctime, path
 
-    def find_last_iv(SMURF, max_ctime=None):
-        a, ctime, base_dir = find_last_action(SMURF, 'analyze_iv_and_save',
+    def find_last_iv(l2_archive, max_ctime=None):
+        a, ctime, base_dir = find_last_action(l2_archive, 'analyze_iv_and_save',
                                             max_ctime=max_ctime)
         files = os.listdir(os.path.join(base_dir,'outputs'))
         info = [ff for ff in files if 'analyze' in ff][0]
@@ -265,7 +265,7 @@ files. For Example::
 Operation Searches
 ====================
 
-Many types of sodetlib operations are saved in the G3tSmurf databases and we
+Many types of sodetlib operations are saved in the L2Archive databases and we
 have many functions meant to be one-liner searches to help find sodetlib
 operations relative to observations. Note, these searches are based on automatic
 file tagging that was implemented in Oct. 2022. Operations from before that may
@@ -295,7 +295,7 @@ Observation Files
 
 There are many instances where we might want to load the SMuRF metadata
 associated with actions that have made it into the database. These function take
-an obs_id and a G3tSmurf instance and return paths or file lists. 
+an obs_id and an L2Archive instance and return paths or file lists. 
 
 .. autofunction:: sotodlib.io.g3tsmurf_utils.get_obs_folder
 .. autofunction:: sotodlib.io.g3tsmurf_utils.get_obs_outputs 
@@ -314,22 +314,22 @@ on ctime `SmurfStatus.from_time(ctime, archive)`.
    :special-members: from_file, from_time
 
 
-.. _g3tsmurf-tables-section:
+.. _l2archive-tables-section:
 
 
-G3tSmurf Full API
------------------
-.. autoclass:: G3tSmurf
+L2Archive Full API
+------------------
+.. autoclass:: L2Archive
    :members:
 
 Database Tables
 ---------------
-.. py:module:: sotodlib.io.g3tsmurf_db
+.. py:module:: sotodlib.io.l2_archive_db
 
 .. image:: images/g3tsmurf_table_relations_202112.png
    :width: 600
 
-.. autoclass:: Observations
+.. autoclass:: L2Observations
 .. autoclass:: Tunes
    :members:
 .. autoclass:: TuneSets

@@ -25,7 +25,7 @@ Configuration file required::
                 'write_relpath': True
             },
         },
-        'g3tsmurf': g3tsmurf_hwp_config.yaml',
+        'l2_archive': l2_archive_config.yaml',
         'imprinter': imprinter.yaml,
     }
 """
@@ -43,7 +43,7 @@ from typing import Optional, Union
 
 from sotodlib import core
 from sotodlib.io.metadata import write_dataset
-from sotodlib.io.load_smurf import G3tSmurf, TuneSets
+from sotodlib.io.load_smurf import L2Archive, TuneSets
 from sotodlib.io.load_book import load_smurf_npy_data, get_cal_obsids
 from sotodlib.io.imprinter import Imprinter
 from sotodlib.site_pipeline.utils.logging import init_logger
@@ -81,11 +81,11 @@ def smurf_detset_info(config: Union[str, dict],
         idx_path = os.path.join(root_dir, idx_path)
     h5_relpath = os.path.relpath(h5_path, start=os.path.dirname(idx_path))
 
-    config['g3tsmurf'] = os.path.expandvars(config['g3tsmurf'])
+    config['l2_archive'] = os.path.expandvars(config['l2_archive'])
     config['imprinter'] = os.path.expandvars(config['imprinter'])
 
-    SMURF = G3tSmurf.from_configs(config['g3tsmurf'])
-    session = SMURF.Session()
+    l2_archive = L2Archive.from_configs(config['l2_archive'])
+    session = l2_archive.Session()
 
     imprinter = Imprinter(config['imprinter'])
     ctx = core.Context(config['archive']['detset']['context'])

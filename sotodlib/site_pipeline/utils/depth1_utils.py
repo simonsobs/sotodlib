@@ -1,4 +1,6 @@
 import os
+import gc
+import ctypes
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
@@ -48,6 +50,7 @@ DEPTH1MAPMAKER_DEFAULTS = {
     "update_delay": None,
     "min_dur": 300,
     "pretend_now_is": None,
+    "cut_type": "full"
 }
 
 SENS_LIMITS = {
@@ -405,7 +408,7 @@ def create_mapmaker_config(
     config.update({k: v for k, v in args.items() if v is not None})
 
     # Certain fields are required. Check if they are all supplied here
-    required_fields = ["area", "context"]
+    required_fields = ["area", "context", "preprocess_config"]
     for req in required_fields:
         if req not in config.keys():
             raise KeyError(
@@ -439,3 +442,13 @@ def write_depth1_map(
 def write_depth1_info(oname: str, info: Dict[Any, Any]):
     putils.mkdir(os.path.dirname(oname))
     bunch.write(oname, info)
+
+
+def release_memory() -> None:
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+

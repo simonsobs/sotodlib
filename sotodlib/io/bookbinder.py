@@ -858,8 +858,8 @@ class BookBinder:
     book : sotodlib.io.imprinter.Books
         Book object to bind
     obsdb : dict
-        Result of imprinter.get_g3tsmurf_obs_for_book. This should be a dict
-        from obs-id to G3tSmurf Observations.
+        Result of imprinter.get_l2_obs_for_book. This should be a dict
+        from obs-id to L2Observations.
     filedb : dict
         Result of imprinter.get_files_for_book. This should be a dict from
         obs-id to the list of smurf-files for that observation.
@@ -1253,8 +1253,8 @@ class BookBinder:
                     if obs.stream_id == sid ][0]
             )
         # just append all tags, order doesn't matter
-        for _, g3tobs in self.obsdb.items():
-            tags.append(g3tobs.tag)
+        for _, l2obs in self.obsdb.items():
+            tags.append(l2obs.tag)
         meta['detsets'] = detsets
 
         hwp_freq = self.ancil.hkdata.hwp_freq
@@ -1727,7 +1727,7 @@ def get_smurf_files(obs, meta_path, all_files=False):
 
     Parameters
     ------------
-    obs : G3tObservations
+    obs : L2Observations
         Observation to pull files from
     meta_path : path
         Smurf metadata path

@@ -9,15 +9,15 @@ file, the OCS agents that appear in it, and the fields each agent published,
 along with their start and stop times.
 
 This is the first stage of the data packaging pipeline and must run before
-``update_g3tsmurf_db``: the ``finalized_until`` fields published by the
-suprsync agents, which G3tSmurf uses to work out how much level 2 data has
+``update_l2_archive``: the ``finalized_until`` fields published by the
+suprsync agents, which L2Archive uses to work out how much level 2 data has
 actually been transferred, are themselves housekeeping data.
 
 By default the update resumes from 10 seconds before the last file already in
 the database. Use ``--from-scratch`` (implied if the database is empty) to
 rebuild from ctime 1.6e9.
 
-It takes the same configuration file as ``update_g3tsmurf_db``, and requires
+It takes the same configuration file as ``update_l2_archive``, and requires
 at minimum the ``data_prefix`` and ``g3thk_db`` keys::
 
     data_prefix : "/path/to/daq-node/"
@@ -43,7 +43,7 @@ def main(config: Optional[str]=None, from_scratch: bool=False, verbosity: int=2)
     Arguments
     ---------
     config: str
-        path to the G3tSmurf/G3tHk configuration file. Requires the
+        path to the L2Archive/G3tHk configuration file. Requires the
         ``data_prefix`` and ``g3thk_db`` keys; the ``finalization`` block, if
         present, supplies the list of OCS instance-ids to index.
     from_scratch: bool
@@ -91,7 +91,7 @@ def get_parser(parser=None):
         )
 
     parser.add_argument('config',
-                        help="G3tSmurf/G3tHk configuration file. Requires the "
+                        help="L2Archive/G3tHk configuration file. Requires the "
                         "'data_prefix' and 'g3thk_db' keys.")
     parser.add_argument('--from-scratch',
                         help="Index from ctime 1.6e9 instead of resuming from "

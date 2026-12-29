@@ -19,8 +19,8 @@ from spt3g import core
 
 from .bookbinder import BookBinder, TimeCodeBinder
 from .load_smurf import (
-    G3tSmurf,
-    Observations as G3tObservations,
+    L2Archive,
+    L2Observations,
     SmurfStatus,
     get_channel_info,
     TimeCodes,
@@ -196,13 +196,13 @@ class Imprinter:
         """Imprinter manages the book database.
         
         Imprinter at the site is set up to be one per level 2 daq node with a
-        one-to-one matching between imprinter instance and g3tsmurf instance. 
+        one-to-one matching between imprinter instance and L2Archive instance. 
 
         Example configuration file::
         
           db_path: imprinter.db
           daq_node: daq-node
-          g3tsmurf: /path/to/config.yaml
+          l2_archive: /path/to/l2_archive_config.yaml
           output_root: /abs/path/to/output
           librarian_conn: string (optional)
           build_hk: True 
@@ -275,10 +275,10 @@ class Imprinter:
         self.db_path = self.config.get("db_path")
         self.daq_node = self.config.get("daq_node")        
         self.output_root = self.config.get("output_root")
-        self.g3tsmurf_config = self.config.get("g3tsmurf")
+        self.l2_archive_config = self.config["l2_archive"]
         self.require_hwp = self.config.get("require_hwp", True)
-        g3tsmurf_cfg = load_configs(self.g3tsmurf_config)
-        self.lvl2_data_root = g3tsmurf_cfg["data_prefix"]
+        l2_archive_cfg = load_configs(self.l2_archive_config)
+        self.lvl2_data_root = l2_archive_cfg["data_prefix"]
 
         self.build_hk = self.config.get("build_hk")
         self.build_det = self.config.get("build_det")
@@ -337,8 +337,8 @@ class Imprinter:
         Base.metadata.create_all(self.engine)
 
         self.session = None
-        self.g3tsmurf_session = None
-        self.archive = None
+        self.l2_session = None
+        self.l2_archive = None
         self.hk_archive = None
         self.librarian = None
 
@@ -360,36 +360,36 @@ class Imprinter:
             self.session = Session()
         return self.session
 
-    def get_g3tsmurf_session(self, return_archive=False):
-        """Get a new g3tsmurf session or return an existing one.
+    def get_l2_session(self, return_archive=False):
+        """Get a new L2Archive session or return an existing one.
 
         Parameter
         ---------
         source: str
             data source, e.g., "sat1", "tsat", "latrt"
         return_archive: bool
-            whether to return SMURF archive object
+            whether to return the L2Archive object
 
         Returns
         -------
-        session: g3tsmurf session
-        archive: if return_archive is true
+        session: L2Archive session
+        l2_archive: L2Archive, if return_archive is true
 
         """
-        if self.g3tsmurf_session is None:
+        if self.l2_session is None:
             (
-                self.g3tsmurf_session,
-                self.archive,
-            ) = create_g3tsmurf_session(self.g3tsmurf_config)
+                self.l2_session,
+                self.l2_archive,
+            ) = create_l2_session(self.l2_archive_config)
         if not return_archive:
-            return self.g3tsmurf_session
-        return self.g3tsmurf_session, self.archive
+            return self.l2_session
+        return self.l2_session, self.l2_archive
 
     def get_g3thk(self):
-        """Get a G3tHk database using the g3tsmurf config file."""
+        """Get a G3tHk database using the L2Archive config file."""
         if self.hk_archive is None:
             self.hk_archive = G3tHk.from_configs(
-                self.g3tsmurf_config
+                self.l2_archive_config
             )
         return self.hk_archive
 
@@ -552,20 +552,20 @@ class Imprinter:
         if not self.build_det:
             return
         session = session or self.get_session()
-        g3session, SMURF = self.get_g3tsmurf_session(return_archive=True)
+        l2_session, l2_archive = self.get_l2_session(return_archive=True)
 
-        final_time = SMURF.get_final_time(
+        final_time = l2_archive.get_final_time(
             self.all_slots, min_ctime, max_ctime, check_control=False
         )
         final_tc = int(final_time//1e5)
-        servers = SMURF.finalize["servers"]
+        servers = l2_archive.finalize["servers"]
         meta_agents = [s["smurf-suprsync"] for s in servers]
         files_agents = [s["timestream-suprsync"] for s in servers]
 
         meta_query = or_(*[TimeCodes.agent == a for a in meta_agents])
         files_query = or_(*[TimeCodes.agent == a for a in files_agents])
 
-        tcs = g3session.query(TimeCodes.timecode)
+        tcs = l2_session.query(TimeCodes.timecode)
         if min_ctime is not None:
             tcs = tcs.filter(TimeCodes.timecode >= int(min_ctime//1e5))
         if max_ctime is not None:
@@ -579,15 +579,15 @@ class Imprinter:
                     f" timecode is {final_tc}"
                 )
                 continue
-            q = g3session.query(TimeCodes).filter(
+            q = l2_session.query(TimeCodes).filter(
                 TimeCodes.timecode == tc,
             )
-            files = g3session.query(TimeCodes.agent).filter(
+            files = l2_session.query(TimeCodes.agent).filter(
                 TimeCodes.timecode==tc,
                 files_query,
                 TimeCodes.suprsync_type == SupRsyncType.FILES.value,
             ).distinct().all()
-            meta = g3session.query(TimeCodes.agent).filter(
+            meta = l2_session.query(TimeCodes.agent).filter(
                 TimeCodes.timecode==tc,
                 meta_query,
                 TimeCodes.suprsync_type == SupRsyncType.META.value,
@@ -738,7 +738,7 @@ class Imprinter:
                     ])
                     raise FileTooLargeError(msg)
 
-            obsdb = self.get_g3tsmurf_obs_for_book(book)
+            obsdb = self.get_l2_obs_for_book(book)
             readout_ids = self.get_readout_ids_for_book(book)
             hk_fields = self.config.get('hk_fields')
 
@@ -1173,19 +1173,19 @@ class Imprinter:
         ] for x in xs]
 
     def _find_incomplete(self, min_ctime, max_ctime, streams=None):
-        """return G3tSmurf session query for incomplete observations
+        """return L2Archive session query for incomplete observations
         """
         if streams is None:
             streams = self.all_slots
 
-        session = self.get_g3tsmurf_session()
-        q = session.query(G3tObservations).filter(
-            G3tObservations.timestamp >= min_ctime,
-            G3tObservations.timestamp <= max_ctime,
-            G3tObservations.stream_id.in_(streams),
+        session = self.get_l2_session()
+        q = session.query(L2Observations).filter(
+            L2Observations.timestamp >= min_ctime,
+            L2Observations.timestamp <= max_ctime,
+            L2Observations.stream_id.in_(streams),
             or_(
-                G3tObservations.stop == None,
-                G3tObservations.stop >= dt.datetime.utcfromtimestamp(max_ctime),
+                L2Observations.stop == None,
+                L2Observations.stop >= dt.datetime.utcfromtimestamp(max_ctime),
             ),
         )
         return q
@@ -1196,15 +1196,15 @@ class Imprinter:
         observation has been streamed from the same slot and, if so, force the 
         completion of the previous observation.
         """
-        g3session, SMURF = self.get_g3tsmurf_session(return_archive=True)
+        l2_session, l2_archive = self.get_l2_session(return_archive=True)
         for obs in incomplete_obs:
             if obs.stop is not None:
                 ## edge case wont fix
                 continue
-            next_obs = g3session.query(G3tObservations).filter(
-                G3tObservations.stream_id == obs.stream_id,
-                G3tObservations.timestamp > obs.timestamp,
-            ).order_by(G3tObservations.timestamp).first()
+            next_obs = l2_session.query(L2Observations).filter(
+                L2Observations.stream_id == obs.stream_id,
+                L2Observations.timestamp > obs.timestamp,
+            ).order_by(L2Observations.timestamp).first()
             if next_obs is not None:
                 ## we've streamed again on this readout slot.
                 ## older obs should be closed
@@ -1212,12 +1212,12 @@ class Imprinter:
                     f"{obs} is incomplete but we have streamed {next_obs} "
                     "from the same slot. Attempting to set stop time"
                 )
-                SMURF.update_observation_files(
-                    obs, g3session, force_stop=True
+                l2_archive.update_observation_files(
+                    obs, l2_session, force_stop=True
                 )    
 
     @loop_over_tubes
-    def update_bookdb_from_g3tsmurf(
+    def update_bookdb_from_l2(
         self,
         tube,
         min_ctime=None,
@@ -1230,7 +1230,7 @@ class Imprinter:
         delay_warning = 3,
         delay_error = 6,
     ):
-        """Update bdb with new observations from g3tsmurf db.
+        """Update bdb with new observations from the L2Archive database.
 
         Parameters
         ----------
@@ -1253,13 +1253,13 @@ class Imprinter:
             if True, return the list of observation sets instead of registering
             books. Useful as a debugging tool
         delay_warning: float, optional
-            if max_ctime - SMURF.final_time > delay_warning: print warning about stale 
+            if max_ctime - l2_archive.final_time > delay_warning: print warning about stale 
             databases. Additionally, for any incomplete observations (obs), if max_ctime 
             - obs.timestamp > delay_warning: look to see if a new stream has been started 
             for obs.stream_id and force completion of the earlier obs.
             delay_warning is specified in hours.
         delay_error: float, optional
-            if max_ctime - SMURF.final_time > delay_error: raise an error about stale 
+            if max_ctime - l2_archive.final_time > delay_error: raise an error about stale 
             databases. Additionally, for any incomplete observations (obs), if max_ctime 
             - obs.timestamp > delay_error: raise error about incomplete obseravtions.
             delay_error is specified in hours.
@@ -1267,12 +1267,12 @@ class Imprinter:
         if not self.build_det:
             return
 
-        session, SMURF = self.get_g3tsmurf_session(return_archive=True)
+        session, l2_archive = self.get_l2_session(return_archive=True)
         # set sensible ctime range is none is given
         if min_ctime is None:
             min_ctime = (
-                session.query(G3tObservations.timestamp)
-                .order_by(G3tObservations.timestamp)
+                session.query(L2Observations.timestamp)
+                .order_by(L2Observations.timestamp)
                 .first()[0]
             )
         if max_ctime is None:
@@ -1291,19 +1291,19 @@ class Imprinter:
         self.logger.debug(f"Looking for observations from stream_ids {streams}")
 
         # check data transfer finalization
-        final_time = SMURF.get_final_time(
+        final_time = l2_archive.get_final_time(
             streams, min_ctime, max_ctime, check_control=True
         )
-        ## this will catch suprsync drops and hk/g3tsmurf databases not being updated
+        ## this will catch suprsync drops and hk/L2Archive databases not being updated
         if final_time < max_ctime:
             if max_ctime - final_time > 3600*delay_error:
                 raise ValueError(
-                   f"G3tSMURF + HK databases are stale. Last updates were "
+                   f"L2Archive + HK databases are stale. Last updates were "
                     f"more than {delay_error} hours in the past."
                 )
             if max_ctime - final_time > 3600*delay_warning:
                 self.logger.warning(
-                    f"G3tSMURF + HK databases are stale. Last updates were "
+                    f"L2Archive + HK databases are stale. Last updates were "
                     f"more than {delay_warning} hours in the past."
                 )
             max_ctime = final_time
@@ -1359,13 +1359,13 @@ class Imprinter:
 
         # find all complete observations that start within the time range and
         # are not already in books
-        obs_q = session.query(G3tObservations).filter(
-            G3tObservations.timestamp >= min_ctime,
-            G3tObservations.timestamp < max_ctime,
-            G3tObservations.stream_id.in_(streams),
-            G3tObservations.stop < max_stop,
-            not_(G3tObservations.stop == None),
-            G3tObservations.obs_id.not_in(already_registered),
+        obs_q = session.query(L2Observations).filter(
+            L2Observations.timestamp >= min_ctime,
+            L2Observations.timestamp < max_ctime,
+            L2Observations.stream_id.in_(streams),
+            L2Observations.stop < max_stop,
+            not_(L2Observations.stop == None),
+            L2Observations.obs_id.not_in(already_registered),
         )
         self.logger.debug(
             f"Found {obs_q.count()} level 2 observations to consider"
@@ -1384,7 +1384,7 @@ class Imprinter:
 
         for stream in streams:
             # loop through all observations for this particular stream_id
-            for str_obs in obs_q.filter(G3tObservations.stream_id == stream).all():
+            for str_obs in obs_q.filter(L2Observations.stream_id == stream).all():
                 # distinguish different types of books
                 # operation book
                 if get_obs_type(str_obs) == "oper":
@@ -1397,20 +1397,20 @@ class Imprinter:
                         # query for all possible types of overlapping 
                         # observations from other streams
                         q = obs_q.filter(
-                            G3tObservations.stream_id != str_obs.stream_id,
-                            G3tObservations.stream_id.in_(streams),
+                            L2Observations.stream_id != str_obs.stream_id,
+                            L2Observations.stream_id.in_(streams),
                             or_(
                                 and_(
-                                    G3tObservations.start <= str_obs.start,
-                                    G3tObservations.stop >= str_obs.stop,
+                                    L2Observations.start <= str_obs.start,
+                                    L2Observations.stop >= str_obs.stop,
                                 ),
                                 and_(
-                                    G3tObservations.stop >= str_obs.start,
-                                    G3tObservations.stop <= str_obs.stop,
+                                    L2Observations.stop >= str_obs.start,
+                                    L2Observations.stop <= str_obs.stop,
                                 ),
                                 and_(
-                                    G3tObservations.start >= str_obs.start,
-                                    G3tObservations.start <= str_obs.stop,
+                                    L2Observations.start >= str_obs.start,
+                                    L2Observations.start <= str_obs.stop,
                                 ),
                             ),
                         )
@@ -1511,11 +1511,11 @@ class Imprinter:
 
         """
         if book.type in ["obs", "oper"]:
-            session = self.get_g3tsmurf_session()
+            session = self.get_l2_session()
             obs_ids = [o.obs_id for o in book.obs]
             obs = (
-                session.query(G3tObservations)
-                .filter(G3tObservations.obs_id.in_(obs_ids))
+                session.query(L2Observations)
+                .filter(L2Observations.obs_id.in_(obs_ids))
                 .all()
             )
 
@@ -1593,15 +1593,15 @@ class Imprinter:
             tcode = int(book.bid.split("_")[1])
         
         session = self.get_session()
-        g3session, SMURF = self.get_g3tsmurf_session(return_archive=True)
-        path = os.path.join(SMURF.archive_path, str(tcode))
+        l2_session, l2_archive = self.get_l2_session(return_archive=True)
+        path = os.path.join(l2_archive.archive_path, str(tcode))
         registered_obs = [ 
             x[0] for x in session.query(Observations.obs_id).join(Books).filter(
             Books.start >= start, 
             Books.start < stop,
             Books.status != WONT_BIND,
         ).all()]
-        db_files = g3session.query(Files).filter(
+        db_files = l2_session.query(Files).filter(
             Files.name.like(f"{path}%")
         ).all()
 
@@ -1627,7 +1627,7 @@ class Imprinter:
             {obs_id: [readout_ids...]}}
 
         """
-        _, SMURF = self.get_g3tsmurf_session(return_archive=True)
+        _, l2_archive = self.get_l2_session(return_archive=True)
         out = {}
         # load all obs and associated files
         for obs_id, files in self.get_files_for_book(book).items():
@@ -1638,15 +1638,15 @@ class Imprinter:
                     f"Readout IDs not found for {obs_id}. SMuRF system was not "
                     "set up for science observations."
                 )
-            ch_info = get_channel_info(status, archive=SMURF)
+            ch_info = get_channel_info(status, archive=l2_archive)
             if "readout_id" not in ch_info:
                 raise MissingReadoutIDError(
-                    f"Readout IDs not found for {obs_id}. Indicates issue with G3tSmurf Indexing"
+                    f"Readout IDs not found for {obs_id}. Indicates issue with L2Archive indexing"
                 )
             checks = ["NONE" in rid for rid in ch_info.readout_id]
             if np.all(checks):
                 raise MissingReadoutIDError(
-                    f"Readout IDs not found for {obs_id}. Indicates issue with G3tSmurf Indexing"
+                    f"Readout IDs not found for {obs_id}. Indicates issue with L2Archive indexing"
                 )
             if np.any(checks):
                 self.logger.info(
@@ -1679,14 +1679,14 @@ class Imprinter:
         if book.type != "oper":
             raise TypeError("Book must have type 'oper'")
 
-        session, arc = self.get_g3tsmurf_session(
+        session, arc = self.get_l2_session(
             book.tel_tube, return_archive=True
         )
 
         obs_ids = [o.obs_id for o in book.obs]
         obs = (
-            session.query(G3tObservations)
-            .filter(G3tObservations.obs_id.in_(obs_ids))
+            session.query(L2Observations)
+            .filter(L2Observations.obs_id.in_(obs_ids))
             .all()
         )
 
@@ -1717,9 +1717,9 @@ class Imprinter:
 
         return files, meta_files
 
-    def get_g3tsmurf_obs_for_book(self, book):
+    def get_l2_obs_for_book(self, book):
         """
-        Get all g3tsmurf observations for a book
+        Get all L2Archive observations for a book
 
         Parameters
         -----------
@@ -1728,14 +1728,14 @@ class Imprinter:
         Returns
         -------
         obs: dict
-            {obs_id: G3tObservations}
+            {obs_id: L2Observations}
 
         """
-        session = self.get_g3tsmurf_session()
+        session = self.get_l2_session()
         obs_ids = [o.obs_id for o in book.obs]
         obs = (
-            session.query(G3tObservations)
-            .filter(G3tObservations.obs_id.in_(obs_ids))
+            session.query(L2Observations)
+            .filter(L2Observations.obs_id.in_(obs_ids))
             .all()
         )
         return {o.obs_id: o for o in obs}
@@ -1870,23 +1870,23 @@ class Imprinter:
         
         self.logger.info(f"Removing level 2 files for {book.bid}")
         if book.type == "obs" or book.type == "oper":
-            session, SMURF = self.get_g3tsmurf_session(
+            session, l2_archive = self.get_l2_session(
                 return_archive=True
             )
-            odic = self.get_g3tsmurf_obs_for_book(book)
+            odic = self.get_l2_obs_for_book(book)
 
             for oid, obs in odic.items():
-                SMURF.delete_observation_files(
+                l2_archive.delete_observation_files(
                     obs, session, dry_run=dry_run, my_logger=self.logger
                 )
         elif book.type == "stray":
-            session, SMURF = self.get_g3tsmurf_session(
+            session, l2_archive = self.get_l2_session(
                 return_archive=True
             )
             flist = self.get_files_for_book(book)
             for f in flist:
                 db_file = session.query(Files).filter(Files.name == f).one()
-                SMURF.delete_file(
+                l2_archive.delete_file(
                     db_file, session, dry_run=dry_run, my_logger=self.logger
                 )
         elif book.type == "smurf":
@@ -1989,17 +1989,17 @@ class Imprinter:
         list of level 2 observation ids not in books
         """
         session = self.get_session()
-        g3session, SMURF = self.get_g3tsmurf_session(return_archive=True)
+        l2_session, l2_archive = self.get_l2_session(return_archive=True)
         registered_obs = [
             x[0] for x in session.query(Observations.obs_id).join(Books).filter(
             Books.start >= dt.datetime.utcfromtimestamp(min_ctime), 
             Books.start < dt.datetime.utcfromtimestamp(max_ctime),
         ).all()]
-        missing_obs = g3session.query(G3tObservations).filter(
-            G3tObservations.timestamp >= min_ctime,
-            G3tObservations.timestamp < max_ctime,
-            G3tObservations.stream_id.in_(self.all_slots),
-            G3tObservations.obs_id.not_in(registered_obs)
+        missing_obs = l2_session.query(L2Observations).filter(
+            L2Observations.timestamp >= min_ctime,
+            L2Observations.timestamp < max_ctime,
+            L2Observations.stream_id.in_(self.all_slots),
+            L2Observations.obs_id.not_in(registered_obs)
         ).all()
         return missing_obs
 
@@ -2088,27 +2088,29 @@ def get_start_and_end(files):
     return t0, t1
 
 
-def create_g3tsmurf_session(config):
-    """create a connection session to g3tsmurf database
+def create_l2_session(config):
+    """create a connection session to the L2Archive database
 
     Parameters
     ----------
     config: str
-        path to a yaml file that contains g3tsmurf db conn details
+        path to a yaml file that contains L2Archive db conn details
         or it could be a dictionary with keys, etc.
 
     Returns
     -------
     session: sqlalchemy session
-        a session to the g3tsmurf database
+        a session to the L2Archive database
+    l2_archive: L2Archive
+        the L2Archive instance
 
     """
     # create database connection
     config = load_configs(config)
     config["db_args"] = {"connect_args": {"check_same_thread": False}}
-    SMURF = G3tSmurf.from_configs(config)
-    session = SMURF.Session()
-    return session, SMURF
+    l2_archive = L2Archive.from_configs(config)
+    session = l2_archive.Session()
+    return session, l2_archive
 
 
 def stream_timestamp(obs_id):
@@ -2130,12 +2132,12 @@ def stream_timestamp(obs_id):
     return "_".join(obs_id.split("_")[1:-1]), obs_id.split("_")[-1]
 
 
-def get_obs_type(obs: G3tObservations):
+def get_obs_type(obs: L2Observations):
     """Get the type of observation based on the observation id
 
     Parameters
     ----------
-    obs: G3tObservations object
+    obs: L2Observations object
 
     Returns
     -------

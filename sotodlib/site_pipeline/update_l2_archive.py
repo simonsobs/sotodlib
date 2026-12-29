@@ -1,5 +1,5 @@
 """
-Script for running updates on (or creating) a g3tsmurf database, the index of
+Script for running updates on (or creating) an L2Archive database, the index of
 level 2 SMuRF data. This setup is specifically designed to work when the data
 is dynamically coming in, meaning it is designed to work from something like a
 cronjob.
@@ -32,10 +32,10 @@ may not be later than the current finalization time, otherwise a gap would be
 silently left in the index.
 
 Configuration file, an expanded version of the one used to connect to a
-G3tSmurf database::
+L2Archive database::
 
     data_prefix : "/path/to/daq-node/"
-    g3tsmurf_db: "/path/to/g3tsmurf.db"
+    l2_archive_db: "/path/to/l2_archive.db"
     g3thk_db: "/path/to/g3hk.db"
 
     finalization:
@@ -60,10 +60,10 @@ from typing import Optional
 
 from sotodlib.site_pipeline.utils.profiler import profile, add_profile_args
 
-from sotodlib.io.load_smurf import G3tSmurf, Observations, logger
+from sotodlib.io.load_smurf import L2Archive, L2Observations, logger
 from sotodlib.io.datapkg_utils import load_configs
 
-@profile("update_g3tsmurf_db")
+@profile("update_l2_archive")
 def main(
     config: Optional[str] = None, update_delay: float = 2,
     from_scratch: bool = False, verbosity: int = 2,
@@ -74,7 +74,7 @@ def main(
     Arguments
     ---------
     config: string
-        configuration file for G3tSmurf
+        configuration file for L2Archive
     update_delay: float
         number of days to 'look back' to update observation information
     from_scratch: bool
@@ -124,7 +124,7 @@ def main(
         min_ctime = (dt.datetime.now() - dt.timedelta(days=update_delay)).timestamp()
 
     cfgs = load_configs( config )
-    SMURF = G3tSmurf.from_configs(cfgs, make_db=make_db)
+    l2_archive = L2Archive.from_configs(cfgs, make_db=make_db)
 
     updates_start = dt.datetime.now().timestamp()
     if max_ctime is not None:
@@ -136,7 +136,7 @@ def main(
     ## make sure we don't have a gap between currently finalized time and when we're 
     ## starting updates now
     if not from_scratch:
-        current_time = SMURF.last_update
+        current_time = l2_archive.last_update
         if min_ctime > current_time:
             raise ValueError(
                 f"min_ctime {min_ctime} is higher than current database coverage"
@@ -145,48 +145,48 @@ def main(
     else:
         current_time = None
     logger.info(
-        f"G3tSmurf is updated through {current_time}. Beginning updates"
+        f"L2Archive is updated through {current_time}. Beginning updates"
         f" from {min_ctime} to {max_ctime}"
     )
 
-    session = SMURF.Session()
-    SMURF.index_metadata(
+    session = l2_archive.Session()
+    l2_archive.index_metadata(
         min_ctime=min_ctime, 
         max_ctime=max_ctime, 
         session=session
     )
 
     logger.info("Starting to index files")
-    SMURF.index_archive(
+    l2_archive.index_archive(
         min_ctime=min_ctime,
         max_ctime=max_ctime,
         show_pb=show_pb,
         session=session
     )
     if index_via_actions:
-        SMURF.index_action_observations(
+        l2_archive.index_action_observations(
             min_ctime=min_ctime,
             max_ctime=max_ctime,
             session=session
         )
-    SMURF.index_timecodes(
+    l2_archive.index_timecodes(
         min_ctime=min_ctime,
         max_ctime=max_ctime,
         session=session
     )
     logger.info("Starting Finialization Update")
-    SMURF.update_finalization(update_time=updates_start, session=session)
-    SMURF.last_update = updates_start
-    logger.info(f"G3tSmurf Finalization Time now {updates_start}")
+    l2_archive.update_finalization(update_time=updates_start, session=session)
+    l2_archive.last_update = updates_start
+    logger.info(f"L2Archive finalization time now {updates_start}")
     
-    new_obs = session.query(Observations).filter(
+    new_obs = session.query(L2Observations).filter(
         or_(
-            ## the replace nonsense is because g3tsmurf is timezone naive. longer
+            ## the replace nonsense is because L2Archive is timezone naive. longer
             ## term thing to deal with.
-            Observations.start >= dt.datetime.fromtimestamp(
+            L2Observations.start >= dt.datetime.fromtimestamp(
                 min_ctime, tz=dt.timezone.utc
             ).replace(tzinfo=None),
-            Observations.start == None,
+            L2Observations.start == None,
         )
     ).all()
 
@@ -202,7 +202,7 @@ def main(
     ## still loop over new_obs to check others for timing
     for obs in new_obs:
         if obs.stop is None or len(obs.tunesets)==0:
-            SMURF.update_observation_files(
+            l2_archive.update_observation_files(
                 obs,
                 session,
                 force=True,
@@ -243,14 +243,14 @@ def main(
 def get_parser(parser=None):
     if parser is None:
         parser = argparse.ArgumentParser(
-            description="Index level 2 SMuRF data into a G3tSmurf database "
+            description="Index level 2 SMuRF data into an L2Archive database "
             "and advance the data transfer finalization time. Run "
             "update_g3thk_database first."
         )
 
     parser.add_argument('config',
-                        help="g3tsmurf db configuration file. Requires the "
-                        "'data_prefix', 'g3tsmurf_db', 'g3thk_db' and "
+                        help="L2Archive db configuration file. Requires the "
+                        "'data_prefix', 'l2_archive_db', 'g3thk_db' and "
                         "'finalization' keys.")
     parser.add_argument('--update-delay', help="Days to subtract from now to set as minimum ctime",
                         default=2, type=float)
