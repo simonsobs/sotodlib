@@ -11,18 +11,23 @@ import argparse
 import time
 
 from sotodlib.coords import det_match, optics
+from sotodlib.coords.det_match_solutions import SolutionsCfg, solve_all
 from sotodlib import core
 from sotodlib.core.metadata import ManifestDb
 from sotodlib.io.metadata import write_dataset
 
+from sotodlib.site_pipeline.utils.logging import init_logger
 
-logger = logging.getLogger("update_det_match")
-if len(logger.handlers) == 0:
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s : %(message)s")
-    handler = logging.StreamHandler()
-    handler.setFormatter(fmt)
-    logger.addHandler(handler)
-logger.setLevel(logging.INFO)
+
+logger = init_logger('update_det_match', 'update-det-match: ')
+
+
+def get_detset_time(detset: str) -> float:
+    """
+    Gets timestamp associated with a detset. Will parse this from the detset
+    name, assuming it is of the form <stream_id>_<time>_tune.
+    """
+    return float(detset.split('_')[-2])
 
 
 @dataclass
@@ -83,7 +88,7 @@ class UpdateDetMatchesConfig:
         Time in seconds before a failed detset will be added to the cache. This
         is to prevent new detsets still acquiring data from being added right
         away.
-    
+
     Attributes
     -------------
     freq_offsets : Optional[np.ndarray]
@@ -105,6 +110,8 @@ class UpdateDetMatchesConfig:
     solution_type: str = 'kaiwen_handmade'
     resonator_set_dir: Optional[str] = None
     time_before_cache_failure: float = float(3600 * 24 * 7)
+    start_time: int = 0
+    stop_time: int = 2**32
 
     def __post_init__(self):
         if self.site_pipeline_root is None:
@@ -113,7 +120,7 @@ class UpdateDetMatchesConfig:
         if self.wafer_map_path is None:
             self.wafer_map_path = os.path.join(
                 self.site_pipeline_root, 'shared/detmapping/wafer_map.yaml')
-        
+
         if self.freq_offset_range_args is not None:
             self.freq_offsets = np.arange(*self.freq_offset_range_args)
         else:
@@ -124,12 +131,12 @@ class UpdateDetMatchesConfig:
 
         if not os.path.exists(self.results_path):
             raise FileNotFoundError(f"Results dir does not exist: {self.results_path}")
-        
+
         allowed_solution_types = ['kaiwen_handmade', 'resonator_set']
         if self.solution_type not in allowed_solution_types:
             raise ValueError(
                 f"Solution type ({self.solution_type}) must be a member of: {allowed_solution_types}")
-        
+
         if self.solution_type == 'resonator_set':
             if self.resonator_set_dir is None:
                 raise ValueError("Must specify resonator_set_dir for solution_type='resonator_set'")
@@ -146,7 +153,7 @@ class Runner:
         self.detcal_db = None
         with open(self.cfg.wafer_map_path, 'r') as f:
             self.wafer_map = yaml.safe_load(f)
-        
+
         self.ufm_to_fp_file = os.path.join(
             cfg.site_pipeline_root, 'shared/focalplane/ufm_to_fp.yaml')
 
@@ -168,7 +175,7 @@ class Runner:
         if self.detcal_db is None:
             raise Exception(
                 f"Could not find detcal metadata entry with name: {cfg.detcal_meta_name}")
-        
+
         self.failed_detset_cache_path = os.path.join(cfg.results_path, 'failed_detsets.yaml')
         self.match_dir = os.path.join(cfg.results_path, 'matches')
         if not os.path.exists(self.match_dir):
@@ -178,6 +185,8 @@ class Runner:
         detsets_all = set(self.detset_db.get_entries(['dataset'])['dataset'])
         if self.cfg.ufms:
             detsets_all = set([d for d in detsets_all if '_'.join(d.split('_')[:2]) in self.cfg.ufms])
+        ts = [get_detset_time(d) for d in detsets_all]
+        detsets_all = set([d for t, d in zip(ts, detsets_all) if t > self.cfg.start_time and t < self.cfg.stop_time])
         failed_detsets = set(get_failed_detsets(self.failed_detset_cache_path))
         finished_detsets = set([os.path.splitext(f)[0] for f in os.listdir(self.match_dir)])
         remaining_detsets = list(detsets_all - failed_detsets - finished_detsets)
@@ -205,13 +214,6 @@ def load_solution_set(runner: Runner, stream_id: str, wafer_slot=None):
         rs.name = 'sol'
         return rs
 
-def get_detset_time(detset: str) -> float:
-    """
-    Gets timestamp associated with a detset. Will parse this from the detset
-    name, assuming it is of the form <stream_id>_<time>_tune.
-    """
-    return float(detset.split('_')[-2])
-
 def add_to_failed_cache(cache_file, detset, msg, cfg: UpdateDetMatchesConfig):
     if time.time() - get_detset_time(detset) < cfg.time_before_cache_failure:
         logger.info(f"{detset} is too recent to add to failed cache")
@@ -221,7 +223,7 @@ def add_to_failed_cache(cache_file, detset, msg, cfg: UpdateDetMatchesConfig):
         with open(cache_file, 'r') as f:
             x = yaml.safe_load(f)
     else:
-        x = {}  
+        x = {}
 
     x[str(detset)] = str(msg)
     with open(cache_file, 'w') as f:
@@ -253,8 +255,9 @@ def run_match_aman(runner: Runner, aman, detset, wafer_slot=None):
             match_pars=match_pars,
         )
         match_pars.freq_offset_mhz = opt_freq
-    match = det_match.Match(rs0, rs1, match_pars=match_pars, 
+    match = det_match.Match(rs0, rs1, match_pars=match_pars,
                      apply_dst_pointing=runner.cfg.apply_solution_pointing)
+
     return match
 
 def run_match(runner: Runner, detset: str) -> bool:
@@ -276,7 +279,7 @@ def run_match(runner: Runner, detset: str) -> bool:
     obsids_with_cal = set(runner.detcal_db.get_entries(['dataset'])['dataset'])
     obs_dset = {r[0] for r in cur}
     obs_ids = sorted(list(
-        obs_all.intersection(obs_dset).intersection(obsids_with_cal)), 
+        obs_all.intersection(obs_dset).intersection(obsids_with_cal)),
         key=lambda s:s.split('_')[1])[::-1]
     if len(obs_ids) == 0:
         add_to_failed_cache(
@@ -296,7 +299,11 @@ def run_match(runner: Runner, detset: str) -> bool:
     finished_detsets = set([os.path.splitext(f)[0] for f in os.listdir(runner.match_dir)])
     new_detsets = []
     for detset in np.unique(aman.det_info.detset):
-        if detset not in finished_detsets:
+        if (
+            detset not in finished_detsets and
+            get_detset_time(detset) > runner.cfg.start_time and
+            get_detset_time(detset) < runner.cfg.stop_time
+        ):
             new_detsets.append(detset)
 
     logger.info(f"Loaded obs_id {obs_id}. Running matches for detsets:")
@@ -304,23 +311,8 @@ def run_match(runner: Runner, detset: str) -> bool:
         logger.info(f"    - {ds}")
 
     for ds in new_detsets:
-
         stream_id = aman.det_info.stream_id[aman.det_info.detset == ds][0]
-        # Try to get wafer slot info from book idx
-        if 'wafer_slots' in book_idx:
-            for ws in book_idx['wafer_slots']:  
-                if ws['stream_id'] == stream_id:
-                    wafer_slot = ws['wafer_slot']
-                    break
-            else:
-                logger.error(
-                    f"Could not find wafer_slot from book index for ds={detset}, "
-                    f"obs_id={obs_id}"
-                )
-                raise Exception("Could not find wafer-slot")
-        else:
-            wafer_slot = None
-
+        wafer_slot = aman.det_info.wafer_slot[aman.det_info.detset == ds][0]
         match = run_match_aman(runner, aman, ds, wafer_slot=wafer_slot)
         fpath = os.path.join(runner.match_dir, f"{ds}.h5")
         match.save(fpath)
@@ -347,8 +339,8 @@ def scan_for_freq_offset(rs0, rs1, freq_offsets, match_pars=None, show_pb=True):
     else:
         match_pars = deepcopy(match_pars)
     freq_offsets = np.array(freq_offsets)
-    
-    rs0 = deepcopy(rs0) 
+
+    rs0 = deepcopy(rs0)
     rs1 = deepcopy(rs1)
 
     costs = np.full_like(freq_offsets, np.nan)
@@ -398,7 +390,7 @@ def update_manifests(runner: Runner, detset):
             }, h5_path)
         else:
             logger.warning(f"Dataset {detset} already exists in db: {db_path}")
-    
+
     write_relpath = runner.cfg.write_relpath
     add_to_db(ra, det_match_idx, det_match_h5, detset,
               write_relpath=write_relpath)
@@ -427,33 +419,56 @@ def update_manifests_all(runner):
         logger.info(f"Adding {ds} to manifests")
         update_manifests(runner, ds)
 
-def make_parser():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('config', type=str, help='path to config file')
-    parser.add_argument('--all', action='store_true', help='run all detsets')
+def get_parser(parser=None):
+    if parser is None:
+        parser = argparse.ArgumentParser()
+    parser.add_argument('config_file', type=str, help='path to config file')
+    parser.add_argument('--run-all', action='store_true', help='run all detsets')
+    parser.add_argument('--solutions-mode', action='store_true',
+                         help='create a det_match solution set')
     return parser
 
-def main(config_file: str, all: bool=False):
-    with open(config_file, 'r') as f:
-        cfg = UpdateDetMatchesConfig(**yaml.safe_load(f))
+def main(config_file: str, run_all: bool=False, solutions_mode: bool=False):
+    """
+    Site-pipeline script to peform detector matching of tunesets to a solution
+    set.
 
-    runner = Runner(cfg)
-
-    remaining_detsets = runner.get_remaining_detsets()
-    logger.info(f"{len(remaining_detsets)} detsets to match")
-    if all:
-        update_manifests_all(runner)
-        for detset in remaining_detsets:
-            run_match(runner, detset)
-            update_manifests_all(runner)
+    ------
+    config_file: str
+        Yaml configuration file for tuneset matching (or solution set matching
+        if solutions_mode is True).
+    run_all: bool
+        Run all detsets if True, otherwise exit after first successful match.
+    solutions_mode: bool
+        Create a det_match solution instead of matching a solution to a tuneset.
+        Requires a solutions configuration file.
+    """
+    if solutions_mode:
+        with open(config_file, "r") as f:
+            cfg = SolutionsCfg(**yaml.safe_load(f))
+        solve_all(cfg)
     else:
-        for detset in remaining_detsets:
-            success = run_match(runner, detset)
+        with open(config_file, 'r') as f:
+            cfg = UpdateDetMatchesConfig(**yaml.safe_load(f))
+
+        runner = Runner(cfg)
+
+        remaining_detsets = runner.get_remaining_detsets()
+        logger.info(f"{len(remaining_detsets)} detsets to match")
+        if run_all:
             update_manifests_all(runner)
-            if success:
-                break
+            for detset in remaining_detsets:
+                logger.info(f"running: {detset}")
+                run_match(runner, detset)
+                update_manifests_all(runner)
+        else:
+            for detset in remaining_detsets:
+                success = run_match(runner, detset)
+                update_manifests_all(runner)
+                if success:
+                    break
 
 if __name__ == '__main__':
-    parser = make_parser()
+    parser = get_parser()
     args = parser.parse_args()
-    main(args.config, all=args.all)
+    main(args.config_file, run_all=args.run_all, solutions_mode=args.solutions_mode)

@@ -8,7 +8,7 @@ from ast import literal_eval
 # such files -- see get_local_file.
 
 RESOURCE_DEFAULTS = {
-    "de421.bsp": "ftp://ssd.jpl.nasa.gov/pub/eph/planets/bsp/de421.bsp",
+    "de421.bsp": "https://ssd.jpl.nasa.gov/ftp/eph/planets/bsp/de421.bsp",
 }
 
 
@@ -17,9 +17,9 @@ def get_local_file(filename: str, cache: bool = True, download: bool = True) -> 
     variable to manage resource files such as a planet catalog from NASA.
 
     RESOURCE_DEFAULTS and SOTODLIB_RESOURCES are dictionaries with key a filename
-    and value either an FTP or absolute path to the file. The FTP path starts with
-    "ftp://" and an absolute path with "file://". For example, a valid value of
-    RESOURCE_DEFAULTS or SOTODLIB_RESOURCES is:
+    and value either a URL or absolute path to the file. The URL path can start with
+    "ftp://", "http://", or "https://" and an absolute path with "file://".
+    For example, a valid value of RESOURCE_DEFAULTS or SOTODLIB_RESOURCES is:
 
     {
     "de421.bsp": "ftp://ssd.jpl.nasa.gov/pub/eph/planets/bsp/de421.bsp",
@@ -77,7 +77,7 @@ def get_local_file(filename: str, cache: bool = True, download: bool = True) -> 
             + "to expose a cached copy through $SOTODLIB_RESOURCES."
         )
 
-    if de_url.startswith("ftp://"):
+    if de_url.startswith(("ftp://", "http://", "https://")):
         # Check if file is already there.
         file_cached = os.path.exists(os.path.join(local_cache, filename))
 

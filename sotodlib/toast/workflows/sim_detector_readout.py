@@ -196,4 +196,12 @@ def simulate_mumux_crosstalk(job, otherargs, runargs, data):
         job_ops.sim_mumux_crosstalk.realization = otherargs.realization
 
     if job_ops.sim_mumux_crosstalk.enabled:
+        # Check for atmosphere in the job
+        atm_enabled = False
+        for atm_name in ("sim_atmosphere", "sim_atmosphere_coarse"):
+            atm_op = getattr(job_ops, atm_name, None)
+            if atm_op is not None and atm_op.enabled:
+                atm_enabled = True
+        job_ops.sim_mumux_crosstalk.atmosphere_simulated = atm_enabled
+
         job_ops.sim_mumux_crosstalk.apply(data)

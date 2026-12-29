@@ -1,6 +1,6 @@
 import warnings
 from dataclasses import dataclass, fields, asdict, field
-from typing import List, Optional, Tuple, Iterator, Union
+from typing import List, Optional, Tuple, Iterator, Union, get_origin, get_args
 from copy import deepcopy
 import h5py
 
@@ -65,23 +65,26 @@ class PointingConfig:
     -----
     fp_file: str
         Path to focal-plane file that is used by the optics module.
+    rx_file: str
+        Path to optics tube YAML file that is used by the optics module.
     wafer_slot: str
         Wafer slot of the UFM. For example: "ws0"
-    tel_type: str
-        Tel type for the optics model. Either "SAT" or "LAT"
+    platform: str
+        Which platform to use for the optics model.
     zemax_path: str
-        If running for a "LAT" tel_type, the path to the zemax file must be specified.
+        If running for the lat platform, the path to the zemax file must be specified.
     roll: float
         Rotation about the line of sight.
         For the LAT this is elev - 60 - corotator.
         For the SAT this is -1*boresight.
     tube_slot: str/int
-        If running for a "LAT" tel_type, the tube slot must be specified.
+        If running for the lat platform, the tube slot must be specified.
         Either the tube name as a string or the tube number as an int.
     """
     fp_file: str
+    rx_file: str
     wafer_slot: str
-    tel_type: str
+    platform: str
     zemax_path: Optional[str] = None
     roll: Optional[float] = 0
     tube_slot: Optional[Union[str, int]] = None
@@ -92,6 +95,10 @@ class PointingConfig:
     fp_pars: dict = field(init=False)
 
     def __post_init__(self):
+        if self.platform.lower() in ["satp1", "satp2", "satp3"]:
+            self.tel_type = "SAT"
+        elif self.platform.lower() == "lat":
+            self.tel_type = "LAT"
         if self.tel_type == 'LAT':
             if self.zemax_path is None:
                 raise ValueError("zemax path must be set for 'LAT' tel_type")
@@ -104,22 +111,37 @@ class PointingConfig:
         self.fp_pars = optics.get_ufm_to_fp_pars(
             self.tel_type, self.wafer_slot, self.fp_file
         )
-        self.dx = self.fp_pars['dx']
-        self.dy = self.fp_pars['dy']
-        self.theta = np.deg2rad(self.fp_pars['theta'])
+
+        self.rx_pars = optics.get_fp_to_rx_pars(
+            self.tube_slot, self.rx_file)
 
     def get_pointing(self, x, y, pol=0):
-        xp = x * np.cos(self.theta) - y * np.sin(self.theta) + self.dx
-        yp = x * np.sin(self.theta) + y * np.cos(self.theta) + self.dy
-
         if self.tel_type.upper() == 'SAT':
-            xi, eta, gamma = optics.SAT_focal_plane(
-                None, x=xp, y=yp, pol=pol, roll=self.roll
+            xi, eta, gamma = optics.get_focal_plane(
+                None,
+                x=x,
+                y=y,
+                pol=pol,
+                roll=self.roll,
+                telescope_flavor="SAT",
+                tube_slot=self.tube_slot,
+                wafer_slot=self.wafer_slot,
+                ufm_to_fp_pars=self.fp_pars,
+                fp_to_rx_pars=self.rx_pars,
             )
         elif self.tel_type.upper() == 'LAT':
-            xi, eta, gamma = optics.LAT_focal_plane(
-                None, self.zemax_path, x=xp, y=yp, pol=pol,
-                roll=self.roll, tube_slot=self.tube_slot
+            xi, eta, gamma = optics.get_focal_plane(
+                None,
+                x=x,
+                y=y,
+                pol=pol,
+                roll=self.roll,
+                telescope_flavor="LAT",
+                tube_slot=self.tube_slot,
+                wafer_slot=self.wafer_slot,
+                ufm_to_fp_pars=self.fp_pars,
+                fp_to_rx_pars=self.rx_pars,
+                zemax_path=self.zemax_path,
             )
         return xi, eta, gamma
 
@@ -140,6 +162,8 @@ class Resonator:
     smurf_subband: int = -1
     readout_id: str = ''
 
+    wafer_slot: str = 'ws.'
+
     xi: float = np.nan
     eta: float = np.nan
     gamma: float = np.nan
@@ -147,10 +171,10 @@ class Resonator:
     bg: int = -1
     det_x: float = np.nan
     det_y: float = np.nan
-    det_row: int = 0
-    det_col: int = 0
+    det_row: Optional[int] = None
+    det_col: Optional[int] = None
     pixel_num: int = 0
-    det_rhomb: str = ''
+    det_rhomb: Optional[str] = None
     det_pol: str = ''
     det_freq: int = 0
     det_bandpass: str = ''
@@ -190,12 +214,18 @@ def apply_design_properties(smurf_res, design_res, in_place=False, apply_pointin
         r = deepcopy(smurf_res)
 
     design_props = [
-        'bg', 'det_x', 'det_y', 'det_row', 'det_col', 'pixel_num', 'det_rhomb',
+        'bg', 'det_x', 'det_y', 'pixel_num',
         'det_pol', 'det_freq', 'det_bandpass', 'det_angle_raw_deg',
         'det_angle_actual_deg', 'det_type', 'det_id', 'is_optical',
         'mux_bondpad', 'mux_subband', 'mux_band', 'mux_channel',
-        'mux_layout_pos'
+        'mux_layout_pos', 'wafer_slot'
     ]
+
+    # for LF
+    for attr in ('det_row', 'det_col', 'det_rhomb'):
+        if getattr(design_res, attr, None) is not None:
+            design_props.append(attr)
+
     if apply_pointing:
         design_props += ['xi', 'eta', 'gamma']
 
@@ -229,7 +259,7 @@ class ResSet:
     def from_array(cls, arr, name=None, ignore_extra_fields=True):
         """
         Creates a ResSet from a numpy structured array (resulting from
-        ``as_array`` method). 
+        ``as_array`` method).
 
         Args
         -----
@@ -267,6 +297,8 @@ class ResSet:
         dtype = []
         data = []
         for field in fields(Resonator):
+            if get_origin(field.type) is Union and type(None) in get_args(field.type):
+                continue
             if field.type == str:
                 typ = '<U50'
             else:
@@ -298,7 +330,9 @@ class ResSet:
         m = aman.det_info.stream_id == stream_id
         if not np.any(m):
             raise ValueError(f"No channels with stream_id {stream_id} in obs")
-        
+
+        wafer_slot = aman.det_info.wafer_slot[m][0]
+
         if det_cal is None:
             det_cal = aman.det_cal
         north_is_highband = get_north_is_highband(
@@ -307,7 +341,10 @@ class ResSet:
         resonators = []
         for i, ri in enumerate(np.where(m)[0]):
             band, channel = aman.det_info.smurf.band[ri], aman.det_info.smurf.channel[ri]
-            is_north = north_is_highband ^ (band < 4)
+            if wafer_slot != "ws.":
+                is_north = north_is_highband ^ (band < 4)
+            else:
+                is_north = 1
             readout_id = aman.det_info.readout_id[ri]
             bg = det_cal.bg[ri]
             res_freq=aman.det_info.smurf.frequency[ri]
@@ -327,7 +364,7 @@ class ResSet:
         return cls(resonators, name=name)
 
     @classmethod
-    def from_tunefile(cls, tunefile, name=None, north_is_highband=True,
+    def from_tunefile(cls, tunefile, wafer_slot, name=None, north_is_highband=True,
                       resfit_file=None, bgmap_file=None):
         """
         Creates an instance based on a smurf-tune file. If a resfit or bgmap
@@ -337,6 +374,8 @@ class ResSet:
         Args:
             tunefile (str):
                 Path to Pysmurf tunefile
+            wafer_slot (str):
+                The wafer slot (ws0, ws., etc.) to load
             name (str):
                 Name to label this ResSet
             north_is_highband (bool):
@@ -355,7 +394,10 @@ class ResSet:
                 continue
 
             for res_idx, d in _v['resonances'].items():
-                is_north = north_is_highband ^ (band < 4)
+                if wafer_slot != "ws.":
+                    is_north = north_is_highband ^ (band < 4)
+                else:
+                    is_north = 1
                 res = Resonator(
                     idx=idx, smurf_res_idx=res_idx, res_freq=d['freq'],
                     smurf_band=band, is_north=is_north
@@ -399,11 +441,16 @@ class ResSet:
         with h5py.File(wafer_info_file) as f:
             wafer_array = np.array(f[array_name])
 
+        # LF does not have det_row, det_col, or rhombus
+        has_det_row = 'dets:wafer.det_row' in wafer_array.dtype.names
+        has_det_col = 'dets:wafer.det_col' in wafer_array.dtype.names
+        has_rhomb = 'dets:wafer.rhombus' in wafer_array.dtype.names
+
         resonators = []
         idx = 0
         for r in wafer_array:
             is_north = r['dets:wafer.coax'] == b'N'
-            res = Resonator(
+            kwargs = dict(
                 idx=idx,
                 det_id=r['dets:det_id'].decode(),
                 mux_bondpad=r['dets:wafer.bond_pad'],
@@ -415,15 +462,24 @@ class ResSet:
                 bg=r['dets:wafer.bias_line'],
                 det_pol=r['dets:wafer.pol'],
                 det_bandpass=r['dets:wafer.bandpass'],
-                det_row=r['dets:wafer.det_row'],
-                det_col=r['dets:wafer.det_col'],
-                det_rhomb=r['dets:wafer.rhombus'],
                 det_type=r['dets:wafer.type'],
                 det_x=r['dets:wafer.x'],
                 det_y=r['dets:wafer.y'],
                 det_angle_actual_deg=r['dets:wafer.angle'],
                 is_north=is_north
             )
+
+            optional_fields = {
+                "det_row": (has_det_row, 'dets:wafer.det_row'),
+                "det_col": (has_det_col, 'dets:wafer.det_col'),
+                "rhombus": (has_rhomb, 'dets:wafer.rhombus'),
+            }
+
+            for key, (found, val) in optional_fields.items():
+                if found and field in r.dtype.names:
+                    kwargs[key] = val
+
+            res = Resonator(**kwargs)
 
             if pt_cfg is not None:
                 res.xi, res.eta, res.gamma = pt_cfg.get_pointing(res.det_x, res.det_y)
@@ -434,8 +490,8 @@ class ResSet:
         return cls(resonators, name=name)
 
     @classmethod
-    def from_solutions(cls, sol_file, north_is_highband=True, name=None,
-                       fp_pars=None, platform='SAT', zemax_path=None):
+    def from_solutions(cls, sol_file, wafer_slot, north_is_highband=True, name=None,
+                       fp_pars=None, platform='LAT', zemax_path=None):
         """
         Creates an instance from an input-solution file. This will include both design data, along with smurf-band
         and smurf-channel info. Resonance frequencies used here are the VNA
@@ -444,16 +500,18 @@ class ResSet:
         Args:
             sol_file (str):
                 Path to solutions file
-            name (str):
-                Name to label this ResSet
+            wafer_slot (str):
+                The wafer solutions to load.
             north_is_highband (bool):
                 True if the north-side of the array corresponds to bands
                 4-8
+            name (str):
+                Name to label this ResSet
             fp_pars (dict):
                 Result of the function ``sotododlib.coords.optics.get_ufm_to_fp_pars``. If this is None, detector positions will
                 not be mapped to pointing angles.
             platform (str):
-                'SAT' or 'LAT'. Used to determine which focal plane function to
+                Which platform.  Used to determine which focal plane function to
                 use for pointing
             zemax_path (str):
                 zemax path, required to get pointing for LAT optics
@@ -469,8 +527,8 @@ class ResSet:
             for i in range(len(labels)):
                 labels[i] = labels[i].strip()
 
-            #Helper needed for when sol file has saved ints as floats
-            def _int(val, null_val=None): 
+            # Helper needed for when sol file has saved ints as floats
+            def _int(val, null_val=None):
                 is_null = (val == 'null' or val == '')
                 if is_null and null_val is not None:
                     return null_val
@@ -483,24 +541,45 @@ class ResSet:
                     continue
                 # is_north = north_is_highband ^ (_int(d['smurf_band']) < 4)
                 # is_north = d['is_north'].lower().strip() == 'true'
-                is_north = _int(d['bias_line']) < 6
+                if wafer_slot != "ws.":
+                    is_north = _int(d['bias_line']) < 6
+                else:
+                    is_north = 1
                 is_optical = (d['is_optical'].lower() == 'true')
-                r = Resonator(
-                    i, res_freq=float(d['freq_mhz']), smurf_band=_int(d['smurf_band']),
-                    bg=_int(d['bias_line']), det_x=float(d['det_x']),
-                    det_y=float(d['det_y']), det_rhomb=d['rhomb'],
-                    det_row=_int(d['det_row']), det_col=_int(d['det_col']),
+
+                kwargs = dict(
+                    i=i,
+                    res_freq=float(d['freq_mhz']),
+                    smurf_band=_int(d['smurf_band']),
+                    bg=_int(d['bias_line']),
+                    det_x=float(d['det_x']),
+                    det_y=float(d['det_y']),
                     pixel_num=_int(d['pixel_num'], null_val=-1),
-                    det_type=d['det_type'], det_id=d['detector_id'].strip(),
-                    mux_band=_int(d['mux_band']), mux_channel=_int(d['mux_channel']),
-                    mux_subband=d['mux_subband'], mux_bondpad=d['bond_pad'],
+                    det_type=d['det_type'],
+                    det_id=d['detector_id'].strip(),
+                    mux_band=_int(d['mux_band']),
+                    mux_channel=_int(d['mux_channel']),
+                    mux_subband=d['mux_subband'],
+                    mux_bondpad=d['bond_pad'],
                     det_angle_raw_deg=float(d['angle_raw_deg']),
                     det_angle_actual_deg=float(d['angle_actual_deg']),
                     mux_layout_pos=_int(d['mux_layout_position']),
-                    det_bandpass=d['bandpass'], det_pol=d['pol'],
+                    det_bandpass=d['bandpass'],
+                    det_pol=d['pol'],
                     is_optical=is_optical,
                     is_north=is_north
                 )
+
+                optional_fields = {
+                    "det_row": ('det_row', _int),
+                    "det_col": ('det_col', _int),
+                    "det_rhomb": ('rhomb', lambda x: x),
+                }
+
+                for key, (src_key, fn) in optional_fields.items():
+                    if src_key in d and d[src_key] not in (None, ''):
+                        kwargs[key] = fn(d[src_key])
+                r = Resonator(**kwargs)
 
                 if _int(d['smurf_channel']) != -1:
                     r.smurf_channel = _int(d['smurf_channel'])
@@ -584,7 +663,7 @@ class MatchParams:
             matching.
         freq_width (float):
             width of exponential to use in the frequency cost function (MHz).
-        dist_width (float)
+        dist_width (float):
             width of exponential to use in the pointing cost function (rad)
         unmatched_good_res_pen (float):
             penalty to apply to leaving a resonator with a good qi unassigned
@@ -597,6 +676,9 @@ class MatchParams:
              - Resonators with OPTC det_type must have pointing data.
              - Resonators with UNRT, SQID, or BARE det_types must _not_ have pointing data.
              - Resonators with DARK or SLOT det_types may or may not have pointing data.
+        allow_unassigned_to_assigned (bool):
+            Allow resonators from dst that do not have an assigned bias group
+            to be matched to one in src that has an assigned bias group.
         assigned_bg_unmatched_pen (float):
             Penalty to apply to leaving a resonator with an assigned bg
             unmatched
@@ -613,10 +695,11 @@ class MatchParams:
     unassigned_slots: int = 1000
     freq_offset_mhz: float = 0.0
     freq_width: float = 2.
-    dist_width: float =0.01
+    dist_width: float = 0.01
     unmatched_good_res_pen: float = 10.
     good_res_qi_thresh: float = 100e3
     enforce_pointing_reqs: bool = False
+    allow_unassigned_to_assigned: bool = True
 
     assigned_bg_unmatched_pen: float = 100000
     unassigned_bg_unmatched_pen: float = 10000
@@ -697,14 +780,19 @@ class Match:
         self.stats = self.get_stats()
 
     def _get_biadjacency_matrix(self) -> np.ndarray:
-        src_arr = self.src.as_array()
-        dst_arr = self.dst.as_array()
+        src_arr = self.src.as_array() # pointing or tuneset
+        dst_arr = self.dst.as_array() # design or pointing
 
         mat = np.zeros((len(self.src), len(self.dst)), dtype=float)
 
-        # N/S mismatch
+        # N/S mismatch (all N for LF)
         m = src_arr['is_north'][:, None] != dst_arr['is_north'][None, :]
         mat[m] = np.inf
+
+        src_no_match = np.isin(src_arr['det_type'], ['NC'])
+        dst_no_match = np.isin(dst_arr['det_type'], ['NC'])
+        mat[src_no_match, :] = np.inf
+        mat[:, dst_no_match] = np.inf
 
         if self.match_pars.enforce_pointing_reqs:
             # Det types of DARK and SLOT are allowed to may or may not have
@@ -714,11 +802,7 @@ class Match:
             src_has_pointing = np.isfinite(src_arr['xi']) & np.isfinite(src_arr['eta'])
             dst_has_pointing = np.isfinite(dst_arr['xi']) & np.isfinite(dst_arr['eta'])
 
-            src_no_match = np.isin(src_arr['det_type'], ['NC'])
-            dst_no_match = np.isin(dst_arr['det_type'], ['NC'])
-            mat[src_no_match, :] = np.inf
-            mat[:, dst_no_match] = np.inf
-
+            # UNRT, SQID, and BARE must not have pointing
             src_pointing_forbidden = np.isin(src_arr['det_type'], ['UNRT', 'SQID', 'BARE'])
             dst_pointing_forbidden = np.isin(dst_arr['det_type'], ['UNRT', 'SQID', 'BARE'])
             m = src_pointing_forbidden[:, None] & dst_has_pointing[None, :]
@@ -726,6 +810,7 @@ class Match:
             m = src_has_pointing[:, None] & dst_pointing_forbidden[None, :]
             mat[m] = np.inf
 
+            # OPTC must have pointing
             src_pointing_required = np.isin(src_arr['det_type'], ['OPTC'])
             dst_pointing_required = np.isin(dst_arr['det_type'], ['OPTC'])
             m = src_pointing_required[:, None] & (~dst_has_pointing[None, :])
@@ -733,19 +818,44 @@ class Match:
             m = (~src_has_pointing[:, None]) & dst_pointing_required[None, :]
             mat[m] = np.inf
 
+        # These should always have BG = -1
+        src_unassigned_type = np.isin(src_arr['det_type'], ['UNRT', 'SQID', 'BARE'])
+        dst_unassigned_type = np.isin(dst_arr['det_type'], ['UNRT', 'SQID', 'BARE'])
+        # pointing or tuneset have unassigned type (shouldn't ever happen since
+        # they won't have det_types yet)
+        m = src_unassigned_type[:, None] & (dst_arr['bg'][None, :] !=-1)
+        mat[m] = np.inf
+        # Design or pointing have unassigned type (should happen since dst
+        # will have det_types)
+        m = dst_unassigned_type[None, :] & (src_arr['bg'][:, None] !=-1)
+        mat[m] = np.inf
+
         # Frequency offset
         df = src_arr['res_freq'][:, None] - dst_arr['res_freq'][None, :]
         df -= self.match_pars.freq_offset_mhz
         mat += np.exp((np.abs(df / self.match_pars.freq_width)) ** 2)
 
-        # BG mismatch
-        bgs_mismatch = src_arr['bg'][:, None] != dst_arr['bg'][None, :]
-        bgs_unassigned = (src_arr['bg'][:, None] == -1) | (dst_arr['bg'][None, :] == -1)
+        # Design or pointing unassigned
+        dst_unassigned = (dst_arr['bg'][None, :] == -1)
+        # pointing or tune unassigned
+        src_unassigned = (src_arr['bg'][:, None] == -1)
 
-        m = bgs_mismatch & bgs_unassigned
+        # Whether or not to match unassigned bg to assigned bgs
+        # don't want matches when matching from design to pointing
+        m = dst_unassigned & (~src_unassigned)
+        if not self.match_pars.allow_unassigned_to_assigned:
+            mat[m] = np.inf
+        else:
+            mat[m] += self.match_pars.unassigned_bg_mismatch_pen
+
+        # Match assigned bg to unassigned bg
+        m = (~dst_unassigned) & src_unassigned
         mat[m] += self.match_pars.unassigned_bg_mismatch_pen
-        m = bgs_mismatch & (~bgs_unassigned)
-        mat[m] += self.match_pars.assigned_bg_mismatch_pen
+
+        # Assigned bgs must not be mismatched
+        bgs_mismatch = src_arr['bg'][:, None] != dst_arr['bg'][None, :]
+        m = bgs_mismatch & (~dst_unassigned) & (~src_unassigned)
+        mat[m] = np.inf
 
         # If pointing, add cost if assigned too far
         dd = np.sqrt(
@@ -801,9 +911,11 @@ class Match:
         for r1, r2 in self.get_match_iter(include_unmatched=True):
             if r1 is None:
                 r2.matched = 0
+                r2.match_idx = -1
                 continue
             if r2 is None:
                 r1.matched = 0
+                r1.match_idx = -1
                 continue
 
             r1.matched = 1
@@ -977,7 +1089,7 @@ def plot_match_freqs(m: Match, is_north=True, show_offset=False, xlim=None):
     for r1, r2 in m.get_match_iter(include_unmatched=False):
         if r1.is_north != is_north:
             continue
-        ax.plot([r1.res_freq, r2.res_freq+offset], [yw, 1-yw], 
+        ax.plot([r1.res_freq, r2.res_freq+offset], [yw, 1-yw],
                 c='grey', alpha=.3)
 
     ax.set_yticks([yw/2, 1-yw/2])

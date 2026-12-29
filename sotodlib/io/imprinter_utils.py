@@ -19,7 +19,7 @@ from sotodlib.io.imprinter import (
     UPLOADED,
     DONE,    
     ObsSet,
-    G3tObservations,
+    L2Observations,
 )
 
 from .load_smurf import (
@@ -96,31 +96,40 @@ def set_book_rebind(imprint, book, update_level2=False):
     imprint.get_session().commit()
 
     if update_level2:
-        g3session, SMURF = imprint.get_g3tsmurf_session(return_archive=True)
-        obs_dict = imprint.get_g3tsmurf_obs_for_book(book)
+        l2_session, l2_archive = imprint.get_l2_session(return_archive=True)
+        obs_dict = imprint.get_l2_obs_for_book(book)
         print(f"Updating level 2 observations")
         for _, obs in obs_dict.items():
-            SMURF.update_observation_files(obs, g3session, force=True)
+            l2_archive.update_observation_files(obs, l2_session, force=True)
 
-def delete_level2_obs_and_book(imprint, book, session=None):
+def delete_level2_obs_and_book(imprint, book, session=None, obs_ok=False):
     """When there are certain readout communication errors, smurf will blindly 
     stream full rate data that is nonsense. For these, we don't want to keep 
     the data in stray books because it's nonsense and it's massive. Delete the 
     level 2 files, observation, and the book.
+
+    Pass obs_ok = True for this to work on observations books.
+
+    This function is NOT for standard level 2 deletion such as what is
+    implemented in cleanup level 2. This function removes all record of the
+    book.
     """
-    assert book.type == "oper", f"This function is for oper books"
+    if not obs_ok:
+        assert book.type == "oper", f"This function is for oper books"
+    else:
+        assert book.type in ["obs", "oper"], "function is for obs/oper books"
     set_book_rebind(imprint, book)
     
     if session is None:
         session = imprint.get_session()
     print(f"Removing Level 2 for {book.bid}")
-    obs_dict = imprint.get_g3tsmurf_obs_for_book(book)
-    g3session, SMURF = imprint.get_g3tsmurf_session(
+    obs_dict = imprint.get_l2_obs_for_book(book)
+    l2_session, l2_archive = imprint.get_l2_session(
         return_archive=True
     )
     for _, obs in obs_dict.items():
-        SMURF.delete_observation_files(
-            obs, g3session, dry_run=False
+        l2_archive.delete_observation_files(
+            obs, l2_session, dry_run=False
         )  
     for o in book.obs:
         session.delete(o)
@@ -128,24 +137,31 @@ def delete_level2_obs_and_book(imprint, book, session=None):
     session.commit()   
 
 
-def remove_level2_obs_from_book(imprint, book, bad_obs_id):
+def remove_level2_obs_from_book(
+    imprint, book, bad_obs_id, 
+    register_wont_bind=False
+):
     """If one level2 observation is problematic, delete that book and re-register without it.
+
+    register_wont_bind: if true, register the removed level 2 observation as a 
+    book and set it's status to WONT_BIND.
     """
     assert book.type == "obs", f"Book should be an 'obs' book"
 
     # keep staged clean
     set_book_rebind(imprint, book)
-    odic = imprint.get_g3tsmurf_obs_for_book(book)
+    odic = imprint.get_l2_obs_for_book(book)
     obs_ids = [k for k in odic.keys()]
     assert bad_obs_id in obs_ids, f"{bad_obs_id} not in book {book.bid}"
     
     new_obs_list = [o for o in obs_ids if o != bad_obs_id]
-    g3session = imprint.get_g3tsmurf_session()
+    l2_session = imprint.get_l2_session()
     olist = [
-        g3session.query(G3tObservations).filter(
-            G3tObservations.obs_id == o
+        l2_session.query(L2Observations).filter(
+            L2Observations.obs_id == o
         ).one() for o in new_obs_list
     ]
+    tel_tube = book.tel_tube
     oset = ObsSet(
         olist,
         mode=book.type, 
@@ -157,7 +173,90 @@ def remove_level2_obs_from_book(imprint, book, bad_obs_id):
         session.delete(o)
     session.delete(book)
     session.commit()
-    return imprint.register_book(oset, session=session)
+    new_book = imprint.register_book(oset, session=session)
+
+    if register_wont_bind:
+        bad_obs = l2_session.query(L2Observations).filter(
+            L2Observations.obs_id == bad_obs_id
+        ).one()
+        bad_oset = ObsSet(
+            [bad_obs],
+            mode='obs',
+            slots=imprint.tubes[tel_tube]['slots'],
+            tel_tube=tel_tube
+        )
+        bad_book = imprint.register_book(bad_oset, session=session)
+        set_book_wont_bind(
+            imprint, bad_book,
+            message=f"Removed from {new_book.bid}: observation {bad_obs_id} excluded during autofix",
+            session=session,
+        )
+
+    return new_book
+
+def split_book_by_obs(imprint, book, session=None):
+    """Split a book with data from multiple wafers into books for each individual wafer.
+
+    If the book contains only one observation, returns the book and makes
+    no changes. Otherwise, deletes the original book from the BookDB and
+    registers a new book for each observation it contained.
+
+    Parameters
+    ----------
+    imprint : Imprinter instance
+    book : str or Book
+        The book to split. If a string, it is looked up via imprint.get_book().
+    session : BookDB session, optional
+        If None, one is obtained from imprint.get_session().
+
+    Returns
+    -------
+    new_books : list of Book
+        The newly registered single-observation books. If the original
+        book had only one observation returns [book].
+    """
+    if session is None:
+        session = imprint.get_session()
+
+    if isinstance(book, str):
+        book = imprint.get_book(book)
+
+    obs_dict = imprint.get_l2_obs_for_book(book)
+
+    if len(obs_dict) <= 1:
+        imprint.logger.info(
+            f"Book {book.bid} has {len(obs_dict)} observation(s); no split needed."
+        )
+        return [book]
+
+    imprint.logger.info(
+        f"Splitting book {book.bid} with {len(obs_dict)} observations into "
+        f"{len(obs_dict)} single-observation books."
+    )
+
+    # Clean up any staged files before re-registering
+    set_book_rebind(imprint, book)
+
+    # Remove the observations from the book to deal with uniqueness constraints
+    for o in book.obs:
+        session.delete(o)
+    session.commit()
+
+    new_books = []
+    for obs_id, obs in obs_dict.items():
+        oset = ObsSet(
+            [obs],
+            mode=book.type,
+            slots=imprint.tubes[book.tel_tube]['slots'],
+            tel_tube=book.tel_tube,
+        )
+        new_book = imprint.register_book(oset, session=session)
+        new_books.append(new_book)
+
+    session.delete(book)
+    session.commit()
+
+    return new_books
 
 def find_overlaps(imprint, obs_id, min_ctime, max_ctime):
     """ helper function for when a level 2 observation could span multiple
@@ -174,7 +273,7 @@ def find_overlaps(imprint, obs_id, min_ctime, max_ctime):
 
     obs_id: level 2 obs_id that overlaps multiple observations
     """
-    obsset = imprint.update_bookdb_from_g3tsmurf(
+    obsset, _ = imprint.update_bookdb_from_l2(
         min_ctime=min_ctime, max_ctime=max_ctime,
         return_obsset=True,
     )
@@ -310,7 +409,7 @@ def report_acu_timestamp_error(imprint, book, max_dt=10):
     return msg
 
 def get_timecode_final(imprint, time_code, type='all'):
-    """Check if all required entries in the g3tsmurf database are present for
+    """Check if all required entries in the L2Archive database are present for
     smurf or stray book regisitration.
     
     Parameters
@@ -332,18 +431,18 @@ def get_timecode_final(imprint, time_code, type='all'):
     """
     assert type in ['all','stray','smurf']
     
-    g3session, SMURF = imprint.get_g3tsmurf_session(return_archive=True)
+    l2_session, l2_archive = imprint.get_l2_session(return_archive=True)
     session = imprint.get_session()
 
     # this is another place I was reminded sqlite does not accept
     # numpy int32s or numpy int64s
     time_code = int(time_code)
 
-    servers = SMURF.finalize["servers"]
+    servers = l2_archive.finalize["servers"]
     meta_agents = [s["smurf-suprsync"] for s in servers]
     files_agents = [s["timestream-suprsync"] for s in servers]
 
-    tcm = g3session.query(TimeCodes.agent).filter(
+    tcm = l2_session.query(TimeCodes.agent).filter(
         TimeCodes.timecode==time_code,
         TimeCodes.agent.in_(meta_agents),
         TimeCodes.suprsync_type == SupRsyncType.META.value,
@@ -358,7 +457,7 @@ def get_timecode_final(imprint, time_code, type='all'):
     if len(tcm) != len(meta_agents):
         return False, 1
 
-    tcf = g3session.query(TimeCodes.agent).filter(
+    tcf = l2_session.query(TimeCodes.agent).filter(
         TimeCodes.timecode == time_code,
         TimeCodes.agent.in_(files_agents),
         TimeCodes.suprsync_type == SupRsyncType.FILES.value,
@@ -383,7 +482,7 @@ def get_timecode_final(imprint, time_code, type='all'):
 
     
 def set_timecode_final(imprint, time_code):
-    """Add required entires to the g3tsmurf database in order to force the smurf
+    """Add required entires to the L2Archive database in order to force the smurf
     and/or stray books to be created. Will be used if there are errors in
     suprsync data transfer.
     
@@ -393,14 +492,14 @@ def set_timecode_final(imprint, time_code):
     time_code: 5-digit ctime code to finalize
     """
 
-    g3session, SMURF = imprint.get_g3tsmurf_session(return_archive=True)
-    servers = SMURF.finalize["servers"]
+    l2_session, l2_archive = imprint.get_l2_session(return_archive=True)
+    servers = l2_archive.finalize["servers"]
     # this is another place I was reminded sqlite does not accept
     # numpy int32s or numpy int64s
     time_code = int(time_code)
     
     for server in servers:
-        tcf = g3session.query(TimeCodes).filter(
+        tcf = l2_session.query(TimeCodes).filter(
             TimeCodes.timecode == time_code,
             TimeCodes.agent == server["timestream-suprsync"],
             TimeCodes.suprsync_type == SupRsyncType.FILES.value,
@@ -412,10 +511,10 @@ def set_timecode_final(imprint, time_code):
                 timecode=time_code,
                 agent=server["timestream-suprsync"],
             )
-            g3session.add(tcf)
-            g3session.commit()
+            l2_session.add(tcf)
+            l2_session.commit()
 
-        tcm = g3session.query(TimeCodes).filter(
+        tcm = l2_session.query(TimeCodes).filter(
             TimeCodes.timecode==time_code,
             TimeCodes.agent == server["smurf-suprsync"],
             TimeCodes.suprsync_type == SupRsyncType.META.value,
@@ -427,5 +526,5 @@ def set_timecode_final(imprint, time_code):
                 timecode=time_code,
                 agent=server["smurf-suprsync"],
             )
-            g3session.add(tcm)     
-            g3session.commit()
+            l2_session.add(tcm)     
+            l2_session.commit()

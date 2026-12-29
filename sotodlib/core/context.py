@@ -78,7 +78,6 @@ class Context(odict):
         self.obsdb = None
         self.detdb = None
         self.obsfiledb = None
-        self.obs_detdb = None
 
         for to_import in self.get('imports', []):
             importlib.import_module(to_import)
@@ -534,18 +533,10 @@ class Context(odict):
         # Call a hook after preparing obs_id but before loading obs
         self._call_hook('before-use-detdb', obs_id=obs_id)
 
-        # Identify whether we should use a detdb or an obs_detdb
-        # If there is an obs_detdb, use that.
-        # Otherwise, use whatever is in self.detdb, even if that is None.
-        if self.obs_detdb is not None:
-            detdb = self.obs_detdb
-        else:
-            detdb = self.detdb
-
         # Initialize det_info, starting with detdb.
         det_info = None
-        if detdb is not None:
-            det_info = detdb.props()
+        if self.detdb is not None:
+            det_info = self.detdb.props()
 
             # Backwards compatibility -- add "readout_id" if not found.
             if 'readout_id' not in det_info.keys:

@@ -53,12 +53,13 @@ from . import (
     make_source_flags,
     make_uncal_beam_map,
     preprocess_tod,
-    update_g3tsmurf_db,
+    update_l2_archive,
     update_hkdb,
     update_obsdb,
     update_obsdb_ancil,
     make_coadd_atomic_map,
     make_cosamp_hk,
+    update_det_match,
 )
 
 # Dictionary matching element name to a submodule (which must have
@@ -76,12 +77,13 @@ ELEMENTS = {
     'make-source-flags': make_source_flags,
     'make-uncal-beam-map': make_uncal_beam_map,
     'preprocess-tod': preprocess_tod,
-    'update-g3tsmurf-db': update_g3tsmurf_db,
+    'update-l2-archive': update_l2_archive,
     'update-hkdb': update_hkdb,
     'update-obsdb': update_obsdb,
     'update-obsdb-ancil': update_obsdb_ancil,
     'make-cosamp-hk': make_cosamp_hk,
-    'make-coadd-atomic-map': make_coadd_atomic_map
+    'make-coadd-atomic-map': make_coadd_atomic_map,
+    'update-det-match': update_det_match,
 }
 
 CLI_NAME = 'so-site-pipeline'

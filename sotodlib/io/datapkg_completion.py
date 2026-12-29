@@ -61,10 +61,10 @@ class DataPackaging:
         self.logger = combine_loggers(self.imprint, fname=log_filename)
         self.session = self.imprint.get_session()
         if self.imprint.build_det:
-            self.g3session, self.SMURF = self.imprint.get_g3tsmurf_session(return_archive=True)
+            self.l2_session, self.l2_archive = self.imprint.get_l2_session(return_archive=True)
         else: 
-            self.g3session = None
-            self.SMURF = None
+            self.l2_session = None
+            self.l2_archive = None
         self.HK = self.imprint.get_g3thk()
 
     def get_first_timecode_on_disk(self, include_hk=True):
@@ -72,8 +72,8 @@ class DataPackaging:
         if self.imprint.build_det:
             tc = min([
                 tc,
-                int(sorted(os.listdir(self.SMURF.meta_path))[0]),
-                int(sorted(os.listdir(self.SMURF.archive_path))[0]),
+                int(sorted(os.listdir(self.l2_archive.meta_path))[0]),
+                int(sorted(os.listdir(self.l2_archive.archive_path))[0]),
             ])
         if include_hk:
             tc = min([
@@ -97,9 +97,9 @@ class DataPackaging:
     def all_files_in_timecode(self, timecode, include_hk=True):
         flist = []
         if self.imprint.build_det:
-            stc = os.path.join(self.SMURF.meta_path, str(timecode))
+            stc = os.path.join(self.l2_archive.meta_path, str(timecode))
             flist.extend(walk_files(stc, include_suprsync=True))
-            ttc = os.path.join(self.SMURF.archive_path, str(timecode))
+            ttc = os.path.join(self.l2_archive.archive_path, str(timecode))
             flist.extend(walk_files(ttc, include_suprsync=True))
         if include_hk:
             htc = os.path.join(self.HK.hkarchive_path, str(timecode))
@@ -109,20 +109,19 @@ class DataPackaging:
     def get_suprsync_files(self, timecode):
         if not self.imprint.build_det:
             return []
-        stc = os.path.join(self.SMURF.meta_path, str(timecode))
-        ttc = os.path.join(self.SMURF.archive_path, str(timecode))
+        stc = os.path.join(self.l2_archive.meta_path, str(timecode))
+        ttc = os.path.join(self.l2_archive.archive_path, str(timecode))
+        htc = os.path.join(self.HK.hkarchive_path, str(timecode))
         flist = []
 
-        if not os.path.exists(stc) and not os.path.exists(ttc):
-            return flist
-        if os.path.exists(ttc) and 'suprsync' in os.listdir(ttc):
-            for root, _, files in os.walk(os.path.join(ttc, 'suprsync')):
-                for name in files:
-                    flist.append(os.path.join(ttc, root, name))
-        if os.path.exists(stc) and 'suprsync' in os.listdir(stc):
-            for root, _, files in os.walk(os.path.join(stc, 'suprsync')):
-                for name in files:
-                    flist.append(os.path.join(stc, root, name))
+        for tc_root in [stc, ttc, htc]:
+            if os.path.exists(tc_root) and 'suprsync' in os.listdir(tc_root):
+                for root, _, files in os.walk(
+                    os.path.join(tc_root, 'suprsync')
+                ):
+                    for name in files:
+                        flist.append(os.path.join(tc_root, root, name))
+
         return flist
 
     def check_hk_registered(self, timecode, complete):
@@ -196,8 +195,8 @@ class DataPackaging:
                 return complete
 
         has_smurf, has_timestreams = True, True
-        stc = os.path.join(self.SMURF.meta_path, str(timecode))
-        ttc = os.path.join(self.SMURF.archive_path, str(timecode))
+        stc = os.path.join(self.l2_archive.meta_path, str(timecode))
+        ttc = os.path.join(self.l2_archive.archive_path, str(timecode))
 
         if not os.path.exists(stc):
             self.logger.debug(f"TC {timecode}: No level 2 smurf folder")
@@ -220,7 +219,7 @@ class DataPackaging:
         if not has_smurf and has_timestreams:
             self.logger.error(f"TC {timecode}: Has timestreams folder without smurf!")        
         
-        overall_final_ctime = self.SMURF.get_final_time(
+        overall_final_ctime = self.l2_archive.get_final_time(
             self.imprint.all_slots, check_control=False
         )
         tcode_limit = int(overall_final_ctime//1e5)
@@ -232,44 +231,44 @@ class DataPackaging:
 
         self.logger.info(f"Checking Timecode {timecode} for completion")
         ## check for files on disk to be in database
-        missing_files = self.SMURF.find_missing_files(
-            timecode, session=self.g3session
+        missing_files = self.l2_archive.find_missing_files(
+            timecode, session=self.l2_session
         )
         if len(missing_files) > 0:
             self.logger.warning(
-                f"{len(missing_files)} files not in G3tSmurf"
+                f"{len(missing_files)} files not in L2Archive"
             )
-            self.SMURF.index_metadata(
+            self.l2_archive.index_metadata(
                 min_ctime=min_ctime, 
                 max_ctime=max_ctime, 
-                session=self.g3session
+                session=self.l2_session
             )
-            self.SMURF.index_archive(
+            self.l2_archive.index_archive(
                 min_ctime=min_ctime, 
                 max_ctime=max_ctime, 
                 show_pb=False, 
-                session=self.g3session
+                session=self.l2_session
             )
-            self.SMURF.index_timecodes(
+            self.l2_archive.index_timecodes(
                 min_ctime=min_ctime, 
                 max_ctime=max_ctime, 
-                session=self.g3session
+                session=self.l2_session
             )
             still_missing = len(
-                self.SMURF.find_missing_files(timecode, session=self.g3session)
+                self.l2_archive.find_missing_files(timecode, session=self.l2_session)
             )
             if still_missing>0:
                 msg = f"{still_missing} file(s) were not able to be added to the " \
-                    "G3tSmurf database."
+                    "L2Archive database."
                 self.logger.error(msg)            
                 complete[0] = False
                 complete[1] += msg+"\n"
         else:
-            self.logger.debug("All files on disk are in G3tSmurf database")
+            self.logger.debug("All files on disk are in L2Archive database")
 
         ## check for level 2 files to be assigned to level 2 observations
-        missing_obs = self.SMURF.find_missing_files_from_obs(
-            timecode, session=self.g3session
+        missing_obs = self.l2_archive.find_missing_files_from_obs(
+            timecode, session=self.l2_session
         )
         if len(missing_obs) > 0:
             msg = f"{len(missing_obs)} files not assigned lvl2 obs"
@@ -284,8 +283,8 @@ class DataPackaging:
                         no_tags += 1
                     else:
                         msg += f"\nTrying to add {fpath} to database"
-                        self.SMURF.add_file( 
-                            fpath, self.g3session, overwrite=True
+                        self.l2_archive.add_file( 
+                            fpath, self.l2_session, overwrite=True
                         )
             if no_tags > 0:
                 msg += f"\n{no_tags} of the files have no tags, so these should "\
@@ -323,9 +322,9 @@ class DataPackaging:
             )
             for obs in obs_list:
                 self.logger.debug(f"Updating {obs}")
-                self.SMURF.update_observation_files(
+                self.l2_archive.update_observation_files(
                     obs, 
-                    self.g3session, 
+                    self.l2_session, 
                     force=True,
                 )
 
@@ -341,7 +340,7 @@ class DataPackaging:
                 " Trying to register them"
             )
             ## add time to max_ctime to account for observations on the edge
-            self.imprint.update_bookdb_from_g3tsmurf(
+            self.imprint.update_bookdb_from_l2(
                 min_ctime=min_ctime, max_ctime=max_ctime+24*2*3600,
             )
             still_missing = self.imprint.find_missing_lvl2_obs_from_books(
@@ -349,7 +348,7 @@ class DataPackaging:
             ) 
             if len(still_missing) > 0 and try_single_obs:
                 self.logger.warning("Trying single stream registration")
-                self.imprint.update_bookdb_from_g3tsmurf(
+                self.imprint.update_bookdb_from_l2(
                     min_ctime=min_ctime, max_ctime=max_ctime+24*2*3600,
                     force_single_stream=True,
                 )   
@@ -402,11 +401,11 @@ class DataPackaging:
             self.logger.info(
                 f"Timecode {timecode} not counted as final: reason {reason}"
             )
-            meta_entries = self.g3session.query(TimeCodes).filter(
+            meta_entries = self.l2_session.query(TimeCodes).filter(
                 TimeCodes.timecode == timecode,
                 TimeCodes.suprsync_type == SupRsyncType.META.value,
             ).count()
-            file_entries = self.g3session.query(TimeCodes).filter(
+            file_entries = self.l2_session.query(TimeCodes).filter(
                 TimeCodes.timecode == timecode,
                 TimeCodes.suprsync_type == SupRsyncType.FILES.value,
             ).count()
@@ -497,10 +496,13 @@ class DataPackaging:
         if books != 0:
             complete[0] = False
             complete[1] += f"Have {books} unbound or failed books in timecode \n"
+        if complete[0]:
+            complete[1] += f"Timecode {timecode} is complete"
         return complete
 
     def books_in_timecode(
-        self, timecode, include_wont_fix=False, include_hk=True
+        self, timecode, include_wont_fix=False, include_hk=True,
+        include_level2_deleted=True,
     ):
         min_ctime = timecode*1e5
         max_ctime = (timecode+1)*1e5
@@ -513,6 +515,8 @@ class DataPackaging:
             q = q.filter(Books.status != WONT_BIND)
         if not include_hk:
             q = q.filter(Books.type != 'hk')
+        if not include_level2_deleted:
+            q = q.filter(not_(Books.lvl2_deleted))
         return q.all()
 
     def file_list_from_database(
@@ -576,6 +580,7 @@ class DataPackaging:
 
     def verify_timecode_deletable(
         self, timecode, verify_with_librarian=True, include_hk=True,
+        raise_extra_db_files=False,
     ):
         """
         Checkes that all books in that timecode are uploaded to the librarian 
@@ -584,11 +589,15 @@ class DataPackaging:
         Steps for checking:
 
         1. Walk the file system and build up a list of all files there
-        2. Go book by book within timecode and build up the list of level 2 
-        files that went into it using the databases. Add any files in suprsync 
-        folders into this list since they aren't book bound but we'd like them 
-        to be deleted 
+        2. Go book by book within timecode and build up the list of level 2
+           files that went into it using the databases. Add any files in
+           suprsync folders into this list since they aren't book bound but
+           we'd like them to be deleted
         3. Compare the two lists and make sure they're the same.
+
+        If raise_extra_db_files is False, don't raise an error if we find files in
+        the database but not on disk. In the last 1 year, this has only happened 
+        when a previous cleanup script failed for a locked database
         """
         deletable = [True, ""]
 
@@ -630,22 +639,47 @@ class DataPackaging:
             msg = f"Files in database but not on disk: {extra_files}"
             for f in missed_files:
                 msg += f"\t{f}\n"
-            self.logger.error(msg)
-            deletable[0] = False
-            deletable[1] += msg
+            if raise_extra_db_files:
+                self.logger.error(msg)
+                deletable[0] = False
+                deletable[1] += msg
+            else:
+                self.logger.warning(msg)
+                deletable[0] = True
+                deletable[1] += msg
+        if deletable[0]:
+            deletable[1] += f"Timecode {timecode} is deletable"
         return deletable
 
     def delete_timecode_level2(
         self, timecode, dry_run=True, include_hk=True, 
         verify_with_librarian=True,
     ):
-        book_list = self.books_in_timecode(timecode, include_hk=include_hk)
+        book_list = self.books_in_timecode(
+            timecode, include_hk=include_hk, 
+            include_level2_deleted=False,
+        )
+        good_to_delete = []
         books_not_deleted = []
 
         for book in book_list:
+            if verify_with_librarian:
+                in_lib = self.imprint.check_book_in_librarian(
+                    book, n_copies=2, n_tries=2,
+                    raise_on_error=False
+                )
+                if in_lib:
+                    good_to_delete.append(book)
+                else:
+                    books_not_deleted.append(book)   
+            else:
+                good_to_delete.append(book)    
+        
+        for book in good_to_delete:
+            # verify false here because, if true, we just checked it
             stat = self.imprint.delete_level2_files(
-                book, verify_with_librarian=verify_with_librarian,
-                n_copies_in_lib=2, dry_run=dry_run, n_tries=2
+                book, verify_with_librarian=False,
+                dry_run=dry_run,
             )
             if stat > 0:
                 books_not_deleted.append(book)    
@@ -655,8 +689,8 @@ class DataPackaging:
             for book in books_not_deleted:
                 msg += f'\t{book.bid}\n'   
             self.logger.error(msg)
-            return False, ""
-        return True, ""
+            return False, msg
+        return True, f"Level 2 deleted for Timecode {timecode}"
 
     
     def delete_timecode_staged(
@@ -687,7 +721,7 @@ class DataPackaging:
                 msg += f'\t{book.bid}\n'   
             self.logger.error(msg)
             return False, msg
-        return True, ""
+        return True, f"Staged deleted for Timecode {timecode}"
     
     def check_and_delete_timecode(
         self, timecode, include_hk=True, verify_with_librarian=True
@@ -710,16 +744,17 @@ class DataPackaging:
             timecode, dry_run=False, include_hk=include_hk,
             verify_with_librarian=verify_with_librarian,
         )
-
-        if not self.imprint.build_det:
-            return check
-        stc = os.path.join(self.SMURF.meta_path, str(timecode))
-        ttc = os.path.join(self.SMURF.archive_path, str(timecode))
-
-        if os.path.exists(stc): 
-            if len(os.listdir(stc)) == 0 or just_suprsync(stc):
-                shutil.rmtree(stc)
-        if os.path.exists(ttc):
-            if len(os.listdir(ttc)) == 0 or just_suprsync(ttc):
-                shutil.rmtree(ttc)
         return check
+
+    def cleanup_level2_folders(self, timecode):
+        if not self.imprint.build_det:
+            return 
+        stc = os.path.join(self.l2_archive.meta_path, str(timecode))
+        ttc = os.path.join(self.l2_archive.archive_path, str(timecode))
+        htc = os.path.join(self.HK.hkarchive_path, str(timecode))
+        
+        for tc_root in [stc, ttc, htc]:
+            if os.path.exists(tc_root): 
+                if len(os.listdir(tc_root)) == 0 or just_suprsync(tc_root):
+                    shutil.rmtree(tc_root)
+        return 

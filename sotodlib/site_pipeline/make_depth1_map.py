@@ -2,6 +2,7 @@ import os
 import time
 import calendar
 import warnings
+import json
 from argparse import ArgumentParser
 
 import numpy as np
@@ -21,7 +22,6 @@ def get_parser(parser=None):
     parser.add_argument(
         "--config-file",
         type=str,
-        default=None,
         help="Path to mapmaker config.yaml file",
     )
 
@@ -47,7 +47,7 @@ def get_parser(parser=None):
     parser.add_argument("-v", "--verbose", action="count")
     parser.add_argument("-q", "--quiet", action="count")
     parser.add_argument(
-        "--cont", action="store_true", default=False, help="continue a run"
+        "--cont", action="store_true", help="continue a run"
     )
     parser.add_argument("-@", "--center-at", type=str)
     parser.add_argument("-w", "--window", type=float)
@@ -62,6 +62,7 @@ def get_parser(parser=None):
     parser.add_argument(
         "-d", "--downsample", type=int, help="Downsample TOD by this factor"
     )
+    parser.add_argument("--cut-type", type=str, help="Cut type: full or poly")
     parser.add_argument("--maxiter", type=int, help="Maximum number of iterative steps")
     parser.add_argument("-T", "--tiled", type=int)
     parser.add_argument(
@@ -77,10 +78,10 @@ def get_parser(parser=None):
         help="number of tasks per group. By default it is 1, but can be higher if you want more than one MPI job working on a depth-1 map, e.g. if you don't have enough memory for so many MPI jobs",
     )
     parser.add_argument(
-        "--rhs", action="store_true", default=False, help="Save the rhs maps"
+        "--rhs", action="store_true", help="Save the rhs maps"
     )
     parser.add_argument(
-        "--bin", action="store_true", default=False, help="Save the bin maps"
+        "--bin", action="store_true", help="Save the bin maps"
     )
     parser.add_argument(
         "--srcsamp",
@@ -109,6 +110,26 @@ def get_parser(parser=None):
     return parser
 
 
+def log_tile_occupancy(signal_map, comm, L, pre="", nobs=0):
+    """Log how many map tiles each rank holds for a tiled SignalMap.
+
+    """
+    geo_work = signal_map.geo_work
+    geo_own = signal_map.rhs.geometry
+    # Pixels per map, and bytes per pixel for rhs + div + hits
+    work_pix = int(np.sum(geo_work.npixs[geo_work.active]))
+    own_pix = int(np.sum(geo_own.npixs[geo_own.active]))
+    ncomp = signal_map.ncomp
+    bytes_per_pix = (ncomp + ncomp**2 + 1) * np.dtype(signal_map.dtype).itemsize
+    L.debug(
+        f"{pre} Tiles rank {comm.rank:4d}/{comm.size}: nobs {nobs:3d} "
+        f"work {geo_work.nactive:5d}/{geo_own.ntile} tiles "
+        f"({work_pix * bytes_per_pix / 2**20:8.1f} MB) "
+        f"owned {geo_own.nactive:5d}/{geo_own.ntile} tiles "
+        f"({own_pix * bytes_per_pix / 2**20:8.1f} MB)"
+    )
+
+
 def make_depth1_map(
     context,
     obslist,
@@ -132,13 +153,15 @@ def make_depth1_map(
     srcsamp_mask=None,
     unit="K",
     min_dets=50,
+    cut_type='full',
+    binned=False,
 ):
     pre = "" if tag is None else tag + " "
     if comm.rank == 0:
         L.info(f"{pre} Initializing equation system")
 
     # Set up our mapmaking equation
-    signal_cut = mapmaking.SignalCut(comm, dtype=dtype_tod)
+    signal_cut = mapmaking.SignalCut(comm, dtype=dtype_tod, cut_type=cut_type)
     signal_map = mapmaking.SignalMap(
         shape,
         wcs,
@@ -208,19 +231,36 @@ def make_depth1_map(
         del obs, pmap, Nt, obs_time_rhs
         nobs_kept += 1
 
+    nobs_kept_local = nobs_kept
     nobs_kept = comm.allreduce(nobs_kept)
     if nobs_kept == 0:
         raise d1u.DataMissing("All data cut")
     mapmaker.prepare()
+    if signal_map.tiled:
+        log_tile_occupancy(signal_map, comm, L, pre=pre, nobs=nobs_kept_local)
     # mapmaker doesn't know about time_rhs, so handle it manually
     if signal_map.tiled:
         time_rhs = tilemap.redistribute(time_rhs, comm)
     else:
         time_rhs = utils.allreduce(time_rhs, comm)
-    if signal_map.tiled:
-        bin_ = tilemap.map_mul(signal_map.idiv, signal_map.rhs)
-    else:
-        bin_ = enmap.map_mul(signal_map.idiv, signal_map.rhs)
+
+    # Copy div as soon as possible to release it.
+    ivar = signal_map.div[0, 0]
+    signal_map.div = None
+    # Hits are not written so release them.
+    signal_map.hits = None
+
+    # As soon as tmap is created release time_rhs.
+    with utils.nowarn():
+        tmap = utils.remove_nan(time_rhs / ivar)
+    del time_rhs
+
+    bin_ = None
+    if binned:
+        if signal_map.tiled:
+            bin_ = tilemap.map_mul(signal_map.idiv, signal_map.rhs)
+        else:
+            bin_ = enmap.map_mul(signal_map.idiv, signal_map.rhs)
     if comm.rank == 0:
         L.info(f"{pre} Solving")
     t1 = time.time()
@@ -232,9 +272,12 @@ def make_depth1_map(
             )
         t1 = time.time()
     map_ = step.x[1]
-    ivar = signal_map.div[0, 0]
-    with utils.nowarn():
-        tmap = utils.remove_nan(time_rhs / ivar)
+    # idiv (ncomp**2 planes) is only needed by the preconditioner during CG.
+    # Drop it before the write (which makes astype copies) so it isn't
+    # carried into the next map.
+    signal_map.idiv = None
+
+    del step, mapmaker, signal_cut, signals
     return bunch.Bunch(
         map=map_, ivar=ivar, tmap=tmap, signal=signal_map, t0=t0, bin=bin_
     )
@@ -272,6 +315,16 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
 
     # Set up logging.
     L = mapmaking.init(level=mapmaking.DEBUG, rank=comm.rank)
+
+    ncpu = comm.gather(len(os.sched_getaffinity(0)), root=0)  # called by all ranks
+    if comm.rank == 0:
+        run_info = {
+            "ranks": comm.size,
+            "ranks_per_group": comm_intra.size,
+            "omp_num_threads": os.environ.get("OMP_NUM_THREADS", "unset"),
+            "cpus_per_rank": min(ncpu) if min(ncpu) == max(ncpu) else f"{min(ncpu)}-{max(ncpu)}",
+        }
+        L.debug(f"Depth1 mapmaker config: {args | run_info}")
 
     # set up the preprocessing
     preproc = _get_config(args["preprocess_config"])
@@ -314,6 +367,20 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
         freq=args["freq"],
         per_tube=True,
     )
+
+    if comm.rank == 0:
+        for key in obskeys:
+            pid, tube, band = (str(k) for k in key)
+            record = {
+                "period": int(pid),
+                "tube": tube,
+                "band": band,
+                "obs": [
+                    {"obs_id": str(o), "wafer": str(w), "band": str(b)} for o, w, b, i in obslists[key]
+                ],
+            }
+            L.debug(f"Obslist per Depth1 map: {json.dumps(record)}")
+
 
     for oi in range(comm_inter.rank, len(obskeys), comm_inter.size):
         pid, detset, band = obskeys[oi]
@@ -367,9 +434,11 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
             # with a single task, but that task might not be the first one, so just
             # make it mpi-aware like the footprint stuff
             subshape, subwcs, _ = d1u.find_footprint(my_tods, wcs, comm=comm_intra)
+            del my_tods
         except d1u.DataMissing as e:
             # This happens if we ended up with no valid tods for some reason
             L.info(f"Skipping {map_name} with {e}")
+            my_tods = None
             continue
 
         # Redistribute the valid tasks. Tasks with nothing to do don't continue
@@ -425,6 +494,8 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
                 srcsamp_mask=srcsamp_mask,
                 unit=args["unit"],
                 min_dets=args["min_dets"],
+                cut_type=args["cut_type"],
+                binned=args["bin"]
             )
 
             # Write them
@@ -452,6 +523,10 @@ def main(config_file, defaults=d1u.DEPTH1MAPMAKER_DEFAULTS, **args):
 
         except d1u.DataMissing as e:
             L.info(f"Skipping {map_name} with {e}")
+        finally:
+            mapdata = None
+            comm_good.Free()
+            d1u.release_memory()
     return True
 
 

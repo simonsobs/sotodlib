@@ -91,7 +91,7 @@ def fourier_filter(tod, filt_function,
     signal = np.atleast_2d(signal)
 
     if (signal.dtype != "float32"):
-        logger.warn(f'fourier_filter: signal dtype {signal.dtype} is not float32. '
+        logger.warning(f'fourier_filter: signal dtype {signal.dtype} is not float32. '
                     f'fourier_filter will demote to float32.')
 
     if isinstance(filt_function, identity_filter):
@@ -359,10 +359,51 @@ def timeshift(freqs, tod, dt=0, invert=False):
             to deconvolve the time shift.
 
     """
+    if isinstance(dt, str):
+        dt = tod[dt]
+    if not np.isscalar(dt):
+        dt = dt[:,None]
     if invert:
         return np.exp(2j * np.pi * freqs * dt)
     else:
         return np.exp(-2j * np.pi * freqs * dt)
+
+@fft_apply_filter
+def timeshift_filter(target, freqs, tod, dt=0, invert=False):
+    """Filter that shifts the signal in time.
+
+    Args:
+        dt: Amount of time shift to apply in second. Positive value will
+            cause the signal to be moved to later samples of the array.
+        invert (bool): If true, returns the inverse transfer function,
+            to deconvolve the time shift.
+
+    """
+    if isinstance(dt, str):
+        dt = tod[dt]
+    if target is None:
+        if not np.isscalar(dt):
+            dt = dt[:,None]
+        if invert:
+            return np.exp(2j * np.pi * freqs * dt)
+        else:
+            return np.exp(-2j * np.pi * freqs * dt)
+
+    # Apply filter directly to FFT in target.
+    if np.isscalar(dt):
+        if invert:
+            target *= np.exp(2j * np.pi * freqs * dt)
+        else:
+            target *= np.exp(-2j * np.pi * freqs * dt)
+        return
+
+    assert(len(dt) == len(target))  # safe zip.
+    if invert:
+        for chdt, dest in zip(dt, target):
+            dest *= np.exp(2j * np.pi * freqs * chdt)
+    else:
+        for chdt, dest in zip(dt, target):
+            dest *= np.exp(-2j * np.pi * freqs * chdt)
 
 @fft_filter
 def low_pass_butter4(freqs, tod, fc):

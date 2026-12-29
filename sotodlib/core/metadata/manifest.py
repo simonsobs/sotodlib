@@ -449,7 +449,11 @@ class ManifestDb:
           ManifestDb.
 
         """
-        conn = sqlite3.connect('file:%s?mode=ro' % filename, uri=True)
+        connect_args = {}
+        timeout_env = os.getenv('SOTODLIB_SQLITE_TIMEOUT')
+        if timeout_env not in (None, ''):
+            connect_args['timeout'] = float(timeout_env)
+        conn = sqlite3.connect('file:%s?mode=ro' % filename, uri=True, **connect_args)
         return cls(conn)
 
     def _get_file_id(self, filename, create=False):
@@ -871,7 +875,7 @@ class DbBatchManager:
         """
         # Check if entry already exists to avoid duplicates
         existing_entries = self.db.inspect(params)
-        if len(existing_entries) == 0:
+        if len(existing_entries) == 0 or replace:
             # Add the entry without committing
             self.db.add_entry(
                 params, filename=filename, create=create, commit=False, replace=replace

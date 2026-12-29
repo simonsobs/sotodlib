@@ -15,7 +15,8 @@ Welcome to SOTODLib's documentation!
    axisman.rst
    flagman.rst
    context.rst
-   g3tsmurf.rst
+   l2_archive.rst
+   data_packaging.rst
    hwp.rst
    hkdb.rst
    io_ancil.rst
@@ -26,6 +27,7 @@ Welcome to SOTODLib's documentation!
    preprocess.rst
    det_match.rst
    site_pipeline.rst
+   profiling.rst
    calibration.rst
    reference.rst
    dev.rst
