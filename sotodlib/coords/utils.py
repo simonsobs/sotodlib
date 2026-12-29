@@ -7,7 +7,7 @@ def make_map(tod,
              cuts=None,
              det_weights=None,
              center_on=None):
-    if tod.signal is not None
+    if tod.signal is not None:
         signal = tod['signal']
 
     if P is None:
