@@ -10,3 +10,4 @@ from . import demod
 from . import pointing_model
 from . import healpix_utils
 from . import sidelobes
+from . import utils
