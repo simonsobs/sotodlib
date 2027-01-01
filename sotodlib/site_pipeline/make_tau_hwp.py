@@ -167,6 +167,10 @@ def _main(
     jstate = 'all' if overwrite else 'open'
     to_do = jdb.get_jobs(jclass=jclass, jstate=jstate, locked=False)
 
+    if len(to_do) == 0:
+        logger.info("No jobs to run")
+        return
+
     futures = []
     with jdb.locked(to_do, count=len(to_do)) as jobs:
         for job in jobs:
